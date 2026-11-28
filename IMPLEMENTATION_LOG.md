@@ -5186,6 +5186,32 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   and a wand round you before the SPRTURN shots (sprturn_norim.bmp against
   sprturn_2.bmp).
 
+### 241. Tilting the camera
+
+- Asked for: "Let me move the camera like vertically too."  A right drag up
+  or down now tilts the view, as left and right turns it (236): down looks
+  more from above, up lower, across the floor.  A diagonal drag does both.
+- From 15 to 70 degrees down (the art's own angle is 23.13), 0.2 degrees a
+  pixel of drag.  Below 15 the walls in front of you start to hide you; 70
+  is as far as the camera goes (vpp_set_camera).
+- Across the art's angle the drag holds for 2 degrees (10 px), a notch: the
+  usual view, where the floors are drawn pixel for pixel, is easy to find
+  again.  Home eases back to it - the option's tilt and the nearest quarter
+  turn.
+- Not saved, like the turn: a new session starts at the option's angle
+  (camera_tilt, 0 = the art's; VULTURE_TILT still overrides).
+- The rim of light (239, 240) finds which side a light is on at the
+  camera's tilt (vrim_lights): a torch's place on the floor and its height
+  scale with the tilt's sine and cosine.
+- Controls page: "Right-drag: turn the camera (left, right) and tilt it (up,
+  down)" and "Home: the usual view again".
+- Probe VULTURE_SELFTEST_TILT: real mouse drags down (45.13), far up (held
+  at 15), a diagonal (turned 36, tilt 27), then Home (23.13, turn 0); then
+  the same frame at fixed tilts from 10 to 70 and the ends turned 30, each
+  timed: 3.5 to 6.6 ms a frame at every tilt (the first frame at a new tilt
+  6 to 14 ms, the light layer being remade).
+- Image: deliverables/screens/s241_camera_tilt.png.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

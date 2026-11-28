@@ -2212,11 +2212,91 @@ vcam_turn(double deg)
     }
 }
 
+/*
+ * IMPLEMENTATION_LOG s241: tilting the camera.  A right drag up or down tilts
+ * the view - down looks more from above, up lower across the floor - between
+ * VCAM_TILT_LO and VCAM_TILT_HI degrees down.  Across the art's own angle the
+ * drag holds a moment (a notch of VCAM_NOTCH degrees of drag), so the usual
+ * view is easy to find again; Home eases back to it and to the nearest
+ * quarter turn.  Not saved: a new session starts at the option's angle.
+ */
+#define VCAM_ART_TILT 23.13 /* the art's own angle: its sine is 22/56 */
+#define VCAM_TILT_LO 15.0
+#define VCAM_TILT_HI 70.0
+#define VCAM_NOTCH 2.0
+#define VCAM_TILT_PX 0.20 /* degrees a pixel of drag */
+static double vcam_traw = -1000.0; /* the drag's tilt before the notch; -1000: not set yet */
+static double vcam_tleft = 0.0;    /* an animated tilt still to make (of vcam_traw) */
+
+/* the tilt option's angle: camera_tilt, 0 = the art's own; VULTURE_TILT overrides */
+static double
+vcam_tilt_base(void)
+{
+    static float env = -2.0f;
+    double tl;
+
+    if (env == -2.0f) {
+        const char *e = getenv("VULTURE_TILT");
+
+        env = e ? (float) atof(e) : -1.0f;
+    }
+    tl = env >= 0.0f ? env : (double) vulture_opts.camera_tilt;
+    tl = tl <= 0.0 ? VCAM_ART_TILT : tl;
+    return tl < VCAM_TILT_LO ? VCAM_TILT_LO : tl > VCAM_TILT_HI ? VCAM_TILT_HI : tl;
+}
+
+/* the tilt a drag's raw value gives: flat for VCAM_NOTCH either side of the art's */
+static double
+vcam_tilt_of(double raw)
+{
+    double d = raw - VCAM_ART_TILT;
+
+    return d > VCAM_NOTCH ? raw - VCAM_NOTCH : d < -VCAM_NOTCH ? raw + VCAM_NOTCH : VCAM_ART_TILT;
+}
+
+/* and back: the raw value for tilt t (the notch's middle for the art's own) */
+static double
+vcam_raw_of(double t)
+{
+    return t > VCAM_ART_TILT + 0.01 ? t + VCAM_NOTCH : t < VCAM_ART_TILT - 0.01 ? t - VCAM_NOTCH : VCAM_ART_TILT;
+}
+
+/* the camera's tilt now (degrees down) */
+static double
+vcam_tilt_now(void)
+{
+    if (vcam_traw < -999.0)
+        vcam_traw = vcam_raw_of(vcam_tilt_base());
+    return vcam_tilt_of(vcam_traw);
+}
+
+/* tilt by deg (of the raw value), held to the range */
+static void
+vcam_tilt_by(double deg)
+{
+    (void) vcam_tilt_now();
+    vcam_traw += deg;
+    vcam_traw = vcam_traw < VCAM_TILT_LO - VCAM_NOTCH   ? VCAM_TILT_LO - VCAM_NOTCH
+                : vcam_traw > VCAM_TILT_HI + VCAM_NOTCH ? VCAM_TILT_HI + VCAM_NOTCH
+                                                        : vcam_traw;
+}
+
+/* Home: the usual view again - the option's tilt, the nearest quarter turn - eased */
+static void
+vcam_home(void)
+{
+    double a = (vulture_view_rot & 3) * 90.0 + vulture_view_yaw + vcam_left;
+
+    (void) vcam_tilt_now();
+    vcam_tleft = vcam_raw_of(vcam_tilt_base()) - vcam_traw;
+    vcam_left += floor(a / 90.0 + 0.5) * 90.0 - a;
+}
+
 static bool
 vcam_busy(Uint32 now)
 {
     (void) now;
-    return fabs(vcam_left) > 0.05;
+    return fabs(vcam_left) > 0.05 || fabs(vcam_tleft) > 0.05; /* s241: a tilt easing back too */
 }
 
 /* each frame, before anything is laid out: the animated turn's next step
@@ -2228,11 +2308,20 @@ vcam_tick(void)
     double dt = vcam_last ? (now - vcam_last) / 1000.0 : 0.016, step;
 
     vcam_last = now;
+    dt = dt > 0.1 ? 0.1 : dt < 0.0 ? 0.0 : dt;
+    if (fabs(vcam_tleft) <= 0.05) /* s241: a tilt easing back (Home) */
+        vcam_tleft = 0.0;
+    else {
+        step = vcam_tleft * (1.0 - exp(-dt / 0.07));
+        if (fabs(vcam_tleft - step) < 0.2)
+            step = vcam_tleft;
+        vcam_tilt_by(step);
+        vcam_tleft -= step;
+    }
     if (fabs(vcam_left) <= 0.05) {
         vcam_left = 0.0;
         return;
     }
-    dt = dt > 0.1 ? 0.1 : dt < 0.0 ? 0.0 : dt;
     step = vcam_left * (1.0 - exp(-dt / 0.07));
     if (fabs(vcam_left - step) < 0.3)
         step = vcam_left;
@@ -2296,18 +2385,9 @@ vcam_quarter(int dir)
 static float
 vpp_tilt(void)
 {
-    static float env = -2.0f;
-    float tl;
-
     if (vpp_probe_tilt >= 0.0f)
         return vpp_probe_tilt;
-    if (env == -2.0f) {
-        const char *e = getenv("VULTURE_TILT");
-
-        env = e ? (float) atof(e) : -1.0f;
-    }
-    tl = env >= 0.0f ? env : (float) vulture_opts.camera_tilt;
-    return tl <= 0.0f ? 23.13f : tl;
+    return (float) vcam_tilt_now(); /* s241: as the right drag left it (at first the option's) */
 }
 
 /* how far back the camera stands for a map h px tall */
@@ -9099,7 +9179,7 @@ static Uint32 vcam_drag_probe_t = 0;
 static int vcam_drag_probe_n = 0;
 
 static void
-vcam_drag_probe_push(Uint32 type, int x, int y, int xrel, Uint32 state)
+vcam_drag_probe_push(Uint32 type, int x, int y, int xrel, Uint32 state, int yrel = 0)
 {
     extern SDL_Window *vulture_sdl_window;
     SDL_Event e;
@@ -9108,7 +9188,7 @@ vcam_drag_probe_push(Uint32 type, int x, int y, int xrel, Uint32 state)
     e.type = type;
     if (type == SDL_MOUSEMOTION) {
         e.motion.windowID = vulture_sdl_window ? SDL_GetWindowID(vulture_sdl_window) : 0;
-        e.motion.x = x, e.motion.y = y, e.motion.xrel = xrel, e.motion.yrel = 0, e.motion.state = state;
+        e.motion.x = x, e.motion.y = y, e.motion.xrel = xrel, e.motion.yrel = yrel, e.motion.state = state;
     } else {
         e.button.windowID = vulture_sdl_window ? SDL_GetWindowID(vulture_sdl_window) : 0;
         e.button.button = SDL_BUTTON_RIGHT, e.button.state = type == SDL_MOUSEBUTTONDOWN ? SDL_PRESSED : SDL_RELEASED;
@@ -9168,6 +9248,124 @@ vcam_drag_probe_tick(Uint32 now)
         vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "rdrag probe: done - rot %d yaw %.1f, still to turn %.1f\n",
                           vulture_view_rot, vulture_view_yaw, vcam_left);
         vcam_drag_probe_t = 0;
+        break;
+    }
+}
+
+/* probe: s241 - VULTURE_SELFTEST_TILT: right drags pushed as real mouse
+   events - down (more from above), far up (held at the low end), a diagonal
+   (turns and tilts) - then Home; then the same frame at fixed tilts
+   (tilt_at_NN.bmp) to judge the range */
+static Uint32 vcam_tilt_probe_t = 0;
+static int vcam_tilt_probe_n = 0;
+
+static void
+vcam_tilt_probe_shot(const char *name)
+{
+    char p[700];
+    Uint64 t0, t1, t2;
+    double f = (double) SDL_GetPerformanceFrequency() / 1000.0;
+
+    levwin->force_redraw();
+    t0 = SDL_GetPerformanceCounter();
+    ROOTWIN->draw_windows();
+    t1 = SDL_GetPerformanceCounter();
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    t2 = SDL_GetPerformanceCounter();
+    snprintf(p, sizeof p, "%s" "\\" "%s.bmp", getenv("VULTURE_SELFTEST"), name);
+    vulture_save_frame_bmp(p);
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__,
+                      "tilt probe: %s - tilt %.2f (raw %.2f, to ease %.2f), rot %d yaw %.1f, dragging %d; "
+                      "drawn in %.1f ms, again %.1f ms\n",
+                      name, vcam_tilt_now(), vcam_traw, vcam_tleft, vulture_view_rot, vulture_view_yaw,
+                      (int) vcam_rdrag, (t1 - t0) / f, (t2 - t1) / f);
+}
+
+static void
+vcam_tilt_probe_tick(Uint32 now)
+{
+    static const int at[8] = { 10, 15, 23, 30, 45, 55, 60, 70 };
+    int cx = vulture_screen ? vulture_screen->w / 2 : 960, cy = vulture_screen ? vulture_screen->h / 2 : 540, k;
+    int n = vcam_tilt_probe_n;
+
+    if (now - vcam_tilt_probe_t < (n ? 400u : 2500u))
+        return;
+    vcam_tilt_probe_t = SDL_GetTicks();
+    vcam_tilt_probe_n++;
+    switch (n) {
+    case 0:
+        vcam_tilt_probe_shot("tilt_start");
+        vcam_drag_probe_push(SDL_MOUSEBUTTONDOWN, cx, cy, 0, 0);
+        break;
+    case 1: /* down 120 px: 24 degrees of drag, 2 of them the notch */
+        for (k = 1; k <= 10; k++)
+            vcam_drag_probe_push(SDL_MOUSEMOTION, cx, cy + 12 * k, 0, SDL_BUTTON_RMASK, 12);
+        break;
+    case 2:
+        vcam_drag_probe_push(SDL_MOUSEBUTTONUP, cx, cy + 120, 0, 0);
+        break;
+    case 3:
+        vcam_tilt_probe_shot("tilt_down");
+        vcam_drag_probe_push(SDL_MOUSEBUTTONDOWN, cx, cy, 0, 0);
+        break;
+    case 4: /* up 360 px: past the low end */
+        for (k = 1; k <= 30; k++)
+            vcam_drag_probe_push(SDL_MOUSEMOTION, cx, cy - 12 * k, 0, SDL_BUTTON_RMASK, -12);
+        break;
+    case 5:
+        vcam_drag_probe_push(SDL_MOUSEBUTTONUP, cx, cy - 360, 0, 0);
+        break;
+    case 6:
+        vcam_tilt_probe_shot("tilt_up");
+        vcam_drag_probe_push(SDL_MOUSEBUTTONDOWN, cx, cy, 0, 0);
+        break;
+    case 7: /* a diagonal, right and down: turns 36 and tilts */
+        for (k = 1; k <= 10; k++)
+            vcam_drag_probe_push(SDL_MOUSEMOTION, cx + 12 * k, cy + 8 * k, 12, SDL_BUTTON_RMASK, 8);
+        break;
+    case 8:
+        vcam_drag_probe_push(SDL_MOUSEBUTTONUP, cx + 120, cy + 80, 0, 0);
+        break;
+    case 9:
+        vcam_tilt_probe_shot("tilt_diag");
+        {
+            SDL_Event e;
+
+            memset(&e, 0, sizeof e);
+            e.type = SDL_KEYDOWN, e.key.keysym.sym = SDLK_HOME, e.key.keysym.scancode = SDL_SCANCODE_HOME;
+            e.key.state = SDL_PRESSED;
+            e.key.windowID = 0;
+            SDL_PushEvent(&e);
+        }
+        break;
+    case 10:
+        vcam_tilt_probe_shot("tilt_home");
+        vcam_drag_probe_push(SDL_MOUSEMOTION, 4, 4, 0, 0); /* the pointer off the map: no hover in the shots */
+        break;
+    default:
+        if (n - 11 < 8) {
+            char nm[32];
+
+            vpp_probe_tilt = (float) at[n - 11];
+            snprintf(nm, sizeof nm, "tilt_at_%02d", at[n - 11]);
+            vcam_tilt_probe_shot(nm);
+            vpp_probe_tilt = -1.0f;
+            break;
+        }
+        if (n - 19 < 2) { /* the ends, turned 30 */
+            char nm[40];
+            double ky = vulture_view_yaw;
+
+            vpp_probe_tilt = n == 19 ? 15.0f : 70.0f;
+            vulture_view_yaw = 30.0;
+            snprintf(nm, sizeof nm, "tilt_at_%02d_turned", (int) vpp_probe_tilt);
+            vcam_tilt_probe_shot(nm);
+            vulture_view_yaw = ky, vpp_probe_tilt = -1.0f;
+            break;
+        }
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "tilt probe: done\n");
+        vcam_tilt_probe_t = 0;
         break;
     }
 }
@@ -12034,6 +12232,8 @@ vulture_idle_bob(bool at_map)
         vcam_probe_tick(now);
     if (vcam_drag_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s236 */
         vcam_drag_probe_tick(now);
+    if (vcam_tilt_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s241 */
+        vcam_tilt_probe_tick(now);
     if (vcam_pan_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s236 */
         vcam_pan_probe_tick(now);
     if (vspr_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s238 */
@@ -15325,6 +15525,8 @@ vselftest(void)
             vcam_probe_t = SDL_GetTicks(), vcam_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_RDRAG")) /* probe: s236 a right drag */
             vcam_drag_probe_t = SDL_GetTicks(), vcam_drag_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_TILT")) /* probe: s241 tilting the camera */
+            vcam_tilt_probe_t = SDL_GetTicks(), vcam_tilt_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_PANFAR")) /* probe: s236 a drag far out */
             vcam_pan_probe_t = SDL_GetTicks(), vcam_pan_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_SPRTURN")) /* probe: s238 sprites turned */
@@ -18425,9 +18627,10 @@ vcontrols_page(void)
         "  Alt\tevery enemy's reach: the squares they can hit you from",
         "  Mouse wheel\tzoom in and out",
         "  Middle-drag\tmove the camera",
-        "  Right-drag\tturn the camera, any angle",
+        "  Right-drag\tturn the camera (left, right) and tilt it (up, down)",
         "  Click your portrait\tcentre the camera on you (double-click: keep it there)",
         "  PageUp / PageDown\tturn the view a quarter",
+        "  Home\tthe usual view again",
         "  Shift+Tab\tthe level map",
         "",
         "Gear and items",
@@ -19164,6 +19367,7 @@ vrim_lights(int j, int i, vrim_t *out)
 {
     int k, n = 0, best[2] = { -1, -1 }, m;
     float bw[2] = { 0.0f, 0.0f };
+    float tl = vpp_tilt() * 0.01745329f, st = sinf(tl), ct = cosf(tl); /* s241 */
 
     for (k = 0; k < (int) vl_pls.size(); k++) {
         const vl_pl_t &p = vl_pls[k];
@@ -19193,7 +19397,7 @@ vrim_lights(int j, int i, vrim_t *out)
         dxs = (float) (V_MAP_XMOD * (va - vb)), dyp = (float) (V_MAP_YMOD * (va + vb));
         ps = (float) (vulture_view_yaw * 3.14159265358979 / 180.0), cs = cosf(ps), sn = sinf(ps);
         rx = dxs * cs + dyp * sn * 2.545455f; /* the camera's turn, on the floor */
-        ry = dyp * cs - dxs * sn * 0.392857f - p.lift;
+        ry = (dyp * cs * 2.545455f - dxs * sn) * st - p.lift * 1.087440f * ct; /* s241: at the camera's tilt */
         dd = (int) floorf(atan2f(ry, rx) / 0.7853982f + 0.5f);
         o.dir = ((dd % 8) + 8) % 8;
         o.r = (Uint8) (p.r > 1.0f ? 255 : p.r < 0.0f ? 0 : (int) (p.r * 255.0f));
@@ -21950,22 +22154,24 @@ levelwin::handle_mousemotion_event(window *target, void *result, int xrel,
      * drag become view shifts; the remainder is a pixel offset. */
     if ((state & SDL_BUTTON_RMASK) && !(state & SDL_BUTTON_MMASK) && vulture_persp_live()) {
         /* s236: a right drag turns the camera (a right click without one
-           still clicks) - every waiting motion folded into this move */
+           still clicks) - every waiting motion folded into this move;
+           s241: up and down it tilts */
         SDL_Event mev;
-        int dx = xrel;
+        int dx = xrel, dy = yrel;
 
         SDL_PumpEvents();
         while (SDL_PeepEvents(&mev, 1, SDL_PEEKEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0
                && (mev.motion.state & SDL_BUTTON_RMASK)) {
             SDL_PeepEvents(&mev, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION);
             vulture_handle_global_event(&mev);
-            dx += mev.motion.xrel;
+            dx += mev.motion.xrel, dy += mev.motion.yrel;
         }
-        vcam_racc += dx < 0 ? -dx : dx;
+        vcam_racc += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
         if (vcam_rdrag || vcam_racc > 6) {
             vcam_rdrag = true;
-            vcam_left = 0.0;
+            vcam_left = 0.0, vcam_tleft = 0.0;
             vcam_turn(dx * 0.30);
+            vcam_tilt_by(dy * VCAM_TILT_PX); /* s241: down - more from above */
             force_redraw();
         }
         return V_EVENT_HANDLED_REDRAW;
@@ -22450,6 +22656,16 @@ levelwin::handle_keydown_event(window *target, void *result, int sym, int mod,
         pline("View turned to %d degrees.  (PageUp/PageDown)",
               vulture_view_rot * 90);
         return V_EVENT_HANDLED_REDRAW;
+
+    /* s241: Home - the usual view again (the option's tilt, the nearest
+     * quarter turn), eased; through the camera only */
+    case SDLK_HOME:
+        if (vpp_wanted() && vulture_gpumap_valid()) {
+            vcam_home();
+            force_redraw();
+            return V_EVENT_HANDLED_REDRAW;
+        }
+        break;
 
     /* F1- F6 trigger macros */
     case SDLK_F1:
