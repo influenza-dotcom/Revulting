@@ -5160,6 +5160,32 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
 - Probes: VULTURE_RIM_DEBUG (full white, and which light), and SPRTURN saves
   sprturn_norim.bmp beside its 0 degree shot.
 
+### 240. Things on the floor catch the light too; a smoother rim
+
+- Asked for: the rim of light (239) on items too.  A thing lying on a square
+  you can see now catches the two strongest lights reaching it, as a
+  creature does (vrim_item from vanim_draw_object: lying still, and falling
+  and bouncing while a drop plays).  Remembered things out of sight do not.
+  A box with its lid up, a boulder rolling in and a thing in flight are
+  drawn their own ways and go without for that moment.
+- Their band is thinner (about 2 px against a creature's 3): most things
+  lie thin, and 3 px lit a sword's blade or a wand nearly through.
+- The rim mask is made a new way, for both.  239 stepped from each pixel
+  toward the light and lit it if it left the shape within 3 px: along a
+  pixel staircase (a blade lying at the iso slope) that lit every other
+  pixel, a dashed line.  Now the sprite's coverage is blurred (binomial,
+  radius 2; radius 1 for the thinner band) and its slope gives the way out
+  of the shape and how near the edge a pixel lies: full on an edge facing
+  the light, fading out by about 107 degrees, smooth along a staircase.
+- A sprite's baked drop shadow (dark, part clear: alpha < 200, r+g+b < 90)
+  is not part of the shape now.  It was (alpha > 128 counted), and its
+  dithered edge caught a light above or to the right as a chequer under the
+  feet.
+- One function lays the rims for both (vrim_lay); the probe
+  VULTURE_SELFTEST_RIMITEMS lays a sword, a potion, a box, gold, a shield
+  and a wand round you before the SPRTURN shots (sprturn_norim.bmp against
+  sprturn_2.bmp).
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

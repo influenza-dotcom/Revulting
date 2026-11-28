@@ -1165,16 +1165,55 @@ struct vrim_t {
 };
 static int vrim_lights(int j, int i, vrim_t *out); /* the two strongest lights' rims on square (j, i) */
 
-/* s's edge toward screen direction dir (eighths from the right, clockwise): white, faded inward */
-static SDL_Surface *
-vrim_mask(SDL_Surface *s, int dir)
+/* s240: a binomial blur of a w x h field, radius r (1 or 2); outside the
+   sprite counts as clear */
+static void
+vrim_blur(const std::vector<float> &a, std::vector<float> &o, int w, int h, int r)
 {
-    std::pair<SDL_Surface *, int> key(s, dir);
+    static const float k5[5] = { 1.0f / 16.0f, 4.0f / 16.0f, 6.0f / 16.0f, 4.0f / 16.0f, 1.0f / 16.0f };
+    static const float k3[3] = { 0.25f, 0.5f, 0.25f };
+    const float *kk = r >= 2 ? k5 : k3;
+    std::vector<float> tb((size_t) w * h, 0.0f);
+    int x, y, q;
+
+    r = r >= 2 ? 2 : 1;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            float acc = 0.0f;
+
+            for (q = -r; q <= r; q++)
+                if (x + q >= 0 && x + q < w)
+                    acc += a[(size_t) y * w + x + q] * kk[q + r];
+            tb[(size_t) y * w + x] = acc;
+        }
+    o.assign((size_t) w * h, 0.0f);
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++) {
+            float acc = 0.0f;
+
+            for (q = -r; q <= r; q++)
+                if (y + q >= 0 && y + q < h)
+                    acc += tb[(size_t) (y + q) * w + x] * kk[q + r];
+            o[(size_t) y * w + x] = acc;
+        }
+}
+
+/* s's edge toward screen direction dir (eighths from the right, clockwise):
+   white, faded inward over about deep (2 or 3) pixels.  s240: from the
+   sprite's coverage blurred - its slope is the way out of the shape (smooth
+   along a pixel staircase, where stepping toward the light lit every other
+   pixel of a sword's blade) and how near the edge a pixel lies; the baked
+   drop shadow (dark, part clear) is not part of the shape (it was, and its
+   dithered edge caught the light in a chequer under the feet) */
+static SDL_Surface *
+vrim_mask(SDL_Surface *s, int dir, int deep)
+{
+    std::pair<SDL_Surface *, int> key(s, dir + 8 * deep);
     std::map<std::pair<SDL_Surface *, int>, SDL_Surface *>::iterator it = vrim_masks.find(key);
     SDL_Surface *c, *o;
     double a = dir * 3.14159265358979 / 4.0;
     float ux = (float) cos(a), uy = (float) sin(a);
-    int w, h, x, y, k;
+    int w, h, x, y;
 
     if (it != vrim_masks.end())
         return it->second;
@@ -1196,30 +1235,88 @@ vrim_mask(SDL_Surface *s, int dir)
     }
     SDL_LockSurface(c);
     SDL_LockSurface(o);
-    for (y = 0; y < h; y++)
-        for (x = 0; x < w; x++) {
-            float st = 0.0f;
+    {
+        std::vector<float> A((size_t) w * h), B5, Bd;
+        float K = deep >= 3 ? 4.5f : 3.5f; /* the edge pixel of a straight edge full; the next ~0.7 (3) or ~0.45 (2) */
 
-            vspr_px(o, x, y) = 0;
-            if ((vspr_px(c, x, y) >> 24) <= 128)
-                continue;
-            for (k = 1; k <= 3; k++) {
-                int xx = (int) floorf(x + 0.5f + ux * k), yy = (int) floorf(y + 0.5f + uy * k);
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                Uint32 px = vspr_px(c, x, y);
+                int pa = (int) (px >> 24);
+                int sum = (int) ((px >> 16) & 255) + (int) ((px >> 8) & 255) + (int) (px & 255);
 
-                if (xx < 0 || yy < 0 || xx >= w || yy >= h || (vspr_px(c, xx, yy) >> 24) <= 128) {
-                    st = k == 1 ? 1.0f : k == 2 ? 0.55f : 0.25f;
-                    break;
-                }
+                A[(size_t) y * w + x] = sum < 90 && pa < 200 ? 0.0f : pa / 255.0f;
             }
-            if (st > 0.0f)
-                vspr_px(o, x, y) = ((Uint32) (st * 255.0f) << 24) | 0x00FFFFFFu;
-        }
+        vrim_blur(A, B5, w, h, 2);
+        if (deep >= 3)
+            Bd = B5;
+        else
+            vrim_blur(A, Bd, w, h, 1);
+#define VRIM_AT(B, xx, yy) ((xx) >= 0 && (xx) < w && (yy) >= 0 && (yy) < h ? (B)[(size_t) (yy) * w + (xx)] : 0.0f)
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                float av = A[(size_t) y * w + x], gx, gy, g5, gd, f, st;
+
+                vspr_px(o, x, y) = 0;
+                if (av <= 0.02f)
+                    continue;
+                gx = (VRIM_AT(B5, x + 1, y) - VRIM_AT(B5, x - 1, y)) * 0.5f;
+                gy = (VRIM_AT(B5, x, y + 1) - VRIM_AT(B5, x, y - 1)) * 0.5f;
+                if ((g5 = sqrtf(gx * gx + gy * gy)) < 0.004f)
+                    continue;
+                f = ((-gx * ux - gy * uy) / g5 + 0.3f) / 0.7f; /* the way out against the light's: */
+                f = f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f;      /* full within ~66 degrees, none past ~107 */
+                f = f * f * (3.0f - 2.0f * f);
+                gx = (VRIM_AT(Bd, x + 1, y) - VRIM_AT(Bd, x - 1, y)) * 0.5f;
+                gy = (VRIM_AT(Bd, x, y + 1) - VRIM_AT(Bd, x, y - 1)) * 0.5f;
+                gd = sqrtf(gx * gx + gy * gy) * K;
+                st = av * (gd > 1.0f ? 1.0f : gd) * f;
+                if (st > 0.004f)
+                    vspr_px(o, x, y) = ((Uint32) (st * 255.0f) << 24) | 0x00FFFFFFu;
+            }
+#undef VRIM_AT
+    }
     SDL_UnlockSurface(o);
     SDL_UnlockSurface(c);
     SDL_FreeSurface(c);
     SDL_SetSurfaceBlendMode(o, SDL_BLENDMODE_ADD);
     vrim_masks[key] = o;
     return o;
+}
+
+/* s239/s240: img, drawn at (dx, dy) in this pose on square (j, i), catches
+   the two strongest lights reaching it on its edges toward them */
+static void
+vrim_lay(SDL_Surface *img, int dx, int dy, double sx, double sy, double deg, int j, int i, int deep)
+{
+    vrim_t rl[2];
+    int nl, k;
+    SDL_Surface *rm;
+
+    if (!vulture_gpumap_on || vrim_off || !img || j < 0)
+        return;
+    nl = vrim_lights(j, i, rl);
+    for (k = 0; k < nl; k++)
+        if ((rm = vrim_mask(img, rl[k].dir, deep)) != NULL) {
+            SDL_SetSurfaceColorMod(rm, rl[k].r, rl[k].g, rl[k].b);
+            SDL_SetSurfaceAlphaMod(rm, (Uint8) rl[k].al);
+            vtx_blit(rm, dx, dy, sx, sy, deg, false, rl[k].al);
+            SDL_SetSurfaceColorMod(rm, 255, 255, 255);
+            SDL_SetSurfaceAlphaMod(rm, 255);
+        }
+}
+
+/* s240: a thing on the floor you can see catches the light too - a thinner
+   band (2 px): most things lie thin, and 3 lit a sword or a wand nearly through */
+static void
+vrim_item(int tile_id, int dx, int dy, double sx, double sy, int j, int i)
+{
+    vulture_tile *tile;
+
+    if (!vulture_gpumap_on || vrim_off || tile_id < 0 || !isok(j, i) || !cansee(j, i))
+        return;
+    if ((tile = vulture_get_tile(tile_id)) != NULL && tile->graphic)
+        vrim_lay(tile->graphic, dx + tile->xmod, dy + tile->ymod, sx, sy, 0.0, j, i, 2);
 }
 
 /* draw a tile facing `face`, transformed */
@@ -1256,20 +1353,8 @@ vtw_put_tile_x(int x, int y, int tile_id, int face, double sx, double sy,
         }
     }
     vtx_blit(img, dx, y + tile->ymod, sx, sy, deg, red, alpha);
-    if (vulture_gpumap_on && vrim_j >= 0 && alpha >= 200 && !vrim_off) { /* s239: its edges toward the lights catch them */
-        vrim_t rl[2];
-        int nl = vrim_lights(vrim_j, vrim_i, rl), k;
-        SDL_Surface *rm;
-
-        for (k = 0; k < nl; k++)
-            if ((rm = vrim_mask(img, rl[k].dir)) != NULL) {
-                SDL_SetSurfaceColorMod(rm, rl[k].r, rl[k].g, rl[k].b);
-                SDL_SetSurfaceAlphaMod(rm, (Uint8) rl[k].al);
-                vtx_blit(rm, dx, y + tile->ymod, sx, sy, deg, false, rl[k].al);
-                SDL_SetSurfaceColorMod(rm, 255, 255, 255);
-                SDL_SetSurfaceAlphaMod(rm, 255);
-            }
-    }
+    if (vrim_j >= 0 && alpha >= 200) /* s239: its edges toward the lights catch them */
+        vrim_lay(img, dx, y + tile->ymod, sx, sy, deg, vrim_j, vrim_i, 3);
     if (vulture_normal_capture && vulture_gpumap_on) { /* s185: recorded for the GPU */
         SDL_Surface *nm = tnm ? tnm : vulture_get_tile_normal(tile_id, flipped);
 
@@ -1548,6 +1633,7 @@ vanim_draw_object(int j, int i, int x, int y, int tile_id)
     if (vanim_kind != 3 || !vanim_drop_on[i][j]
         || !(tile = vulture_get_tile(tile_id)) || !tile->graphic) {
         vulture_put_tile(x, y, tile_id);
+        vrim_item(tile_id, x, y, 1.0, 1.0, j, i); /* s240: its edges toward the lights catch them */
         return;
     }
     if (t < 0.5) {                       /* fall, accelerating */
@@ -1577,6 +1663,7 @@ vanim_draw_object(int j, int i, int x, int y, int tile_id)
     }
     vtx_blit(tile->graphic, x + tile->xmod, y + tile->ymod + (int) oy,
              sx, sy, 0.0, false, 255);
+    vrim_item(tile_id, x, y + (int) oy, sx, sy, j, i); /* s240 */
 }
 
 /* play queued deaths whose monster is gone from the map */
@@ -15242,6 +15329,25 @@ vselftest(void)
             vcam_pan_probe_t = SDL_GetTicks(), vcam_pan_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_SPRTURN")) /* probe: s238 sprites turned */
             vspr_probe_t = SDL_GetTicks(), vspr_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
+            static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
+            static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
+            int q;
+
+            for (q = 0; q < 6; q++) {
+                int ox = u.ux + od[q][0], oy = u.uy + od[q][1];
+
+                if (!isok(ox, oy) || !ACCESSIBLE(levl[ox][oy].typ) || IS_DOOR(levl[ox][oy].typ))
+                    continue;
+                if (ot[q] == GOLD_PIECE)
+                    (void) mkgold(40L, ox, oy);
+                else
+                    (void) mksobj_at(ot[q], ox, oy, TRUE, FALSE);
+                newsym(ox, oy);
+                vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "rimitems probe: %d at %d,%d\n", ot[q], ox, oy);
+            }
+            flush_screen(1); /* the map shows them (it lags the core until a flush) */
+        }
         if (getenv("VULTURE_SELFTEST_TORCH")) { /* probe: s211 torches */
             vtorch_probe_t = SDL_GetTicks(), vtorch_probe_n = 0;
             break;
