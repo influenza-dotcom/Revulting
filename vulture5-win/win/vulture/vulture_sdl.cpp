@@ -1442,7 +1442,17 @@ static SDL_Texture *vgm_hd_texture(SDL_Surface *s)
 				return ti->second;
 			if ((t = SDL_CreateTexture(vulture_gpu, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC,
 			                           mi->second->w, mi->second->h)) != NULL) {
-				SDL_UpdateTexture(t, NULL, mi->second->pixels, mi->second->pitch);
+				SDL_Surface *dc = SDL_ConvertSurfaceFormat(mi->second, SDL_PIXELFORMAT_ARGB8888, 0);
+
+				if (dc && SDL_LockSurface(dc) == 0) { /* s252: its clear pixels its neighbours' colour, as
+				                                         vgm_texture's (tilted, the tops had black dotted seams) */
+					vgm_dilate(dc);
+					SDL_UnlockSurface(dc);
+					SDL_UpdateTexture(t, NULL, dc->pixels, dc->pitch);
+				} else
+					SDL_UpdateTexture(t, NULL, mi->second->pixels, mi->second->pitch);
+				if (dc)
+					SDL_FreeSurface(dc);
 				vgm_hd_made_t[s] = t;
 			}
 			return t;
@@ -1875,6 +1885,34 @@ static SDL_Texture *vgm_plane_hd(SDL_Surface *s)
 	SDL_Surface *c, *o, *lo;
 	SDL_Texture *t = NULL;
 
+	{ /* s252: HD art made in code (a top in its wall's stone): no rings to mend */
+		std::unordered_map<SDL_Surface *, SDL_Surface *>::iterator mi = vgm_hd_made.find(s);
+
+		if (mi != vgm_hd_made.end()) {
+			char k[64];
+
+			snprintf(k, sizeof k, "made|%p|%p|plane", (void *) s, (void *) mi->second);
+			name = k;
+			if ((ci = vgm_hd_cache.find(name)) != vgm_hd_cache.end())
+				return ci->second;
+			if (vgm_hd_none.count(name))
+				return NULL;
+			c = SDL_ConvertSurfaceFormat(mi->second, SDL_PIXELFORMAT_ARGB8888, 0);
+			o = c ? vgm_plane_surface(c, 2 * VGM_PLANE_PAD, NULL) : NULL;
+			if (c)
+				SDL_FreeSurface(c);
+			if (o && (t = SDL_CreateTexture(vulture_gpu, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, o->w,
+			                                o->h)) != NULL)
+				SDL_UpdateTexture(t, NULL, o->pixels, o->pitch);
+			if (o)
+				SDL_FreeSurface(o);
+			if (t)
+				vgm_hd_cache[name] = t;
+			else
+				vgm_hd_none[name] = true;
+			return t;
+		}
+	}
 	if (si == vgm_hd_src.end() || vgm_hd_state != 1 || si->second.cut)
 		return NULL;
 	name = vgm_hd_name(si->second) + "|plane";
@@ -2750,7 +2788,8 @@ void vulture_gpumap_blit(SDL_Surface *s, const SDL_Rect *srcrect, int x, int y)
 	SDL_GetSurfaceColorMod(s, &r, &g, &b);
 	SDL_GetSurfaceAlphaMod(s, &a);
 	if (vpp_active()) { /* s233: through the camera */
-		if (vpp_dia && vpp_mode == 1 && !srcrect) { /* s251: a floor square, laid as its diamond */
+		if (vpp_dia && (vpp_mode == 1 || vpp_mode == 4) && !srcrect) { /* s251: a floor square (s252: or a top),
+		                                                                   laid as its diamond */
 			SDL_Texture *pt = vgm_plane_texture(s, vgm_view || vpp_hdfloor);
 
 			if (pt) {
@@ -3301,7 +3340,7 @@ void vulture_gpumap_normal(SDL_Surface *s, int x, int y)
 	r.s = s, r.x = x, r.y = y, r.ex = false, r.sx = r.sy = 1.0, r.deg = 0.0, r.alpha = 255;
 	r.quad = false, r.holed = false;
 	r.pm = vulture_persp_save(r.pp); /* s233 */
-	if (vpp_dia && vpp_mode == 1) { /* s251 */
+	if (vpp_dia && (vpp_mode == 1 || vpp_mode == 4)) { /* s251, s252 */
 		r.dia = true;
 		r.dc[0] = vpp_dcx, r.dc[1] = vpp_dcy, r.dc[2] = vpp_dhx, r.dc[3] = vpp_dhy;
 	}

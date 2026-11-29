@@ -5500,6 +5500,23 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   VULTURE_SELFTEST_EXHIDE (a side of every explosion's 3x3 as if out of
   sight).  Image: deliverables/screens/s251_floor_and_fire.png.
 
+### 252. The rock's tops without seams, tilted
+
+- The user: "let's work on polishing what we have now".  A sweep of the
+  probes at the user's own view (camera.txt: turned 29.7, tilted 31.8 -
+  WALLS, DOOR, FURN, GHOST, COND, XRAY, IMPACT, FALL, ARC, WATER, TORCH,
+  LIFE, STAIRS, DARK) found the tops of the rock (the ceiling, s219-s225)
+  edged with dotted dark seams once tilted past the art (s235: tops from
+  the HD art).  The tops' HD art is made in code (s229: the wall's HD face
+  warped flat) and vgm_hd_texture uploaded such art as it was - its clear
+  pixels black, which linear filtering bled into every edge.  Now such
+  art's clear pixels take their neighbours' colour first (vgm_dilate, as
+  for every other texture), and a top is laid as its diamond like a floor
+  square (s251: vulture_persp_diamond in ceiling mode, (x, y - h) +- (56,
+  22); vgm_plane_hd takes art made in code, no rings to mend), its marker
+  normal the same.  The see-through tops round you are as they were.
+  The rest of the sweep looked right.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

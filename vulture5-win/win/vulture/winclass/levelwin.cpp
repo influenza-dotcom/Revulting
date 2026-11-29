@@ -11948,9 +11948,12 @@ vrock_cap_put(int x, int y, int h, int sh, int var, float f, int lips = 0, bool 
             vulture_gpumap_normal_holed(nm, cx0, cy0, (float) vwall_hx, (float) (vwall_hy - VWALL_BODY), VWALL_R0,
                                         VWALL_R1, amin);
     } else {
+        if (!vfloor_dia_off) /* s252: through the camera, laid as its diamond (straight edges, no seam) */
+            vulture_persp_diamond(true, (float) x, (float) (y - h), (float) V_MAP_XMOD, (float) V_MAP_YMOD);
         vulture_put_img(cx0, cy0, c);
         if (vulture_normal_capture && nm && vulture_gpumap_on)
             vulture_gpumap_normal(nm, cx0, cy0);
+        vulture_persp_diamond(false, 0.0f, 0.0f, 0.0f, 0.0f);
     }
     SDL_SetSurfaceColorMod(c, 255, 255, 255);
     SDL_SetSurfaceAlphaMod(c, 255);
