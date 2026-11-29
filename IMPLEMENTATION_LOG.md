@@ -5300,6 +5300,35 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   _DOF_LOG, _PERSP and _NO_DOF before each run - set in one run's Extra they
   carried into the next runs of the same script.
 
+### 246. Seen from above, what stands is shorter
+
+- The user asked why the sprites don't change with the vertical tilt.  A
+  sprite is one drawing from the art's angle: it has no top of a head to
+  show.  Offline (scratchpad pitchproto.py) the depth field of 238 turned
+  about the horizontal axis barely changed anything; the only visible change
+  is the height foreshortening - shown to the user as four columns, and the
+  user picked "like real 3D".
+- The creatures, you, the furniture that stands (244) and the trees are
+  drawn squashed toward their feet by the cosine of how far the camera's
+  tilt is from the art's own: 0.93 at 45 degrees, 0.68 at 70, exactly as
+  drawn at the usual view.  A scale in vtx_blit's pose, so the zoomed HD art
+  and the rims and normals stay with it.  The creature's ys is scaled once,
+  before its reflection, its drawing, your record (vcond) and the x-ray
+  record; dying (falling over, thinning away), last seen (221), trees.
+- Things lying on the floor stay as drawn.
+- Everything at a height over them comes down with them (vup): speech
+  bubbles, barks, damage numbers, sleep Zs, stunned stars, blood, the
+  carried lights' and burning creatures' halos, the blows' flashes, the
+  impact burst, rays and explosions at chest height, wand flashes, the
+  level-up spiral and beam, warning sparks, the pet marker, the
+  conditions over you, and the furniture's own life (a fountain's plume and
+  drops, the sink's drip, the altar's incense, the throne's studs, a falling
+  leaf).
+- Seen at 23 (unchanged), 45 and 70 with TILT, FURN, IMPACT, SPELL and LIFE:
+  at 70 the bubbles, numbers, flashes and the pet's heart sit on the shorter
+  creatures, the fountain's plume on its shorter basin.
+- Image: deliverables/screens/s246_shorter_from_above.png.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

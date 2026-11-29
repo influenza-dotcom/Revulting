@@ -1488,6 +1488,8 @@ vtw_put_tile_x(int x, int y, int tile_id, int face, double sx, double sy,
  * the creatures (s238) and, where you can see it, catches the lights on its
  * edges like them (s239).  The ways down are holes in the floor: as they were.
  */
+static double vspr_hk(void); /* s246 */
+
 static bool
 vfurn_stands(int furn)
 {
@@ -1502,7 +1504,7 @@ vfurn_put(int x, int y, int j, int i, int furn)
     if (!vulture_gpumap_on || !vfurn_stands(furn))
         return false;
     vrim_j = isok(j, i) && cansee(j, i) ? j : -1, vrim_i = i;
-    vtw_put_tile_x(x, y, furn, 0, 1.0, 1.0, 0.0, false, 255);
+    vtw_put_tile_x(x, y, furn, 0, 1.0, vspr_hk(), 0.0, false, 255); /* s246: shorter seen from above */
     vrim_j = vrim_i = -1;
     return true;
 }
@@ -2611,6 +2613,32 @@ vpp_tilt(void)
     return (float) vcam_tilt_now(); /* s241: as the right drag left it (at first the option's) */
 }
 
+/*
+ * IMPLEMENTATION_LOG s246: seen from above, what stands is shorter - "like
+ * real 3D", the user's pick of the ways shown.  The creatures, you, the
+ * furniture that stands and the trees are drawn squashed toward their feet
+ * by the cosine of how far the camera's tilt is from the art's own (23.13):
+ * 0.93 at 45 degrees, 0.68 at 70; as drawn at the usual view.  The things
+ * lying on the floor stay as drawn.  Everything shown at a height over a
+ * creature or a piece of furniture comes down with it (vup): speech, barks,
+ * damage numbers, sleep, stars, halos, the blows' flashes, rays and
+ * explosions at chest height, a fountain's plume, an altar's incense.
+ */
+static double
+vspr_hk(void)
+{
+    if (!vulture_persp_live())
+        return 1.0;
+    return cos((vpp_tilt() - VCAM_ART_TILT) * 3.14159265358979 / 180.0);
+}
+
+/* a height over the floor (px, as the art has it) as it is seen now */
+static int
+vup(double n)
+{
+    return (int) floor(n * vspr_hk() + 0.5);
+}
+
 /* how far back the camera stands for a map h px tall */
 static float
 vpp_distance(int h)
@@ -3234,7 +3262,7 @@ vsay_draw(const vfx_ent &e, double age, int cx, int cy, int vx, int vy)
     }
     bw += 14, bh = (int) lines.size() * lh + 8;
     vfx_mover_screen(x, y, cx, cy, vx, vy, &sx, &sy); /* s184 */
-    bx = sx - bw / 2, by = sy - 100 - bh;
+    bx = sx - bw / 2, by = sy - vup(100) - bh; /* s246 */
     if (!e.mid) /* above a bark line, if one is showing */
         for (i = 0; i < vfx_list.size(); i++)
             if (vfx_list[i].kind == 4
@@ -3377,7 +3405,7 @@ vhalo_draw(int cx, int cy, int vx, int vy)
         if (!isok(ls->x, ls->y) || !cansee(ls->x, ls->y) || ls->range <= 0)
             continue;
         vfx_square_screen(ls->x, ls->y, cx, cy, vx, vy, &sx, &sy);
-        vhalo(sx, sy - 30, (int) (30 + 9 * ls->range), 255, 190, 110, (int) (60 * fl));
+        vhalo(sx, sy - vup(30), (int) (30 + 9 * ls->range), 255, 190, 110, (int) (60 * fl));
     }
     for (m = fmon; m; m = m->nmon) { /* fire, lightning and frost creatures */
         int k, kind = 0;
@@ -3395,11 +3423,11 @@ vhalo_draw(int cx, int cy, int vx, int vy)
             continue;
         vfx_square_screen(m->mx, m->my, cx, cy, vx, vy, &sx, &sy);
         if (kind == 1)
-            vhalo(sx, sy - 34, 70, 255, 120, 40, (int) (95 + 25 * sin(t * 11.0 + m->m_id)));
+            vhalo(sx, sy - vup(34), 70, 255, 120, 40, (int) (95 + 25 * sin(t * 11.0 + m->m_id)));
         else if (kind == 2)
-            vhalo(sx, sy - 34, 64, 150, 180, 255, (rand() % 5) ? 70 : 140);
+            vhalo(sx, sy - vup(34), 64, 150, 180, 255, (rand() % 5) ? 70 : 140);
         else
-            vhalo(sx, sy - 34, 60, 140, 200, 255, 60);
+            vhalo(sx, sy - vup(34), 60, 140, 200, 255, 60);
     }
     for (x = vx - 14; x <= vx + 14; x++) /* water glints and lava pulses */
         for (y = vy - 14; y <= vy + 14; y++) {
@@ -3604,7 +3632,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
             if (f > u)
                 break;
             a = base - 1.1 + 2.2 * f;
-            vfx_dot(sx + (int) (30 * cos(a)), sy - 26 + (int) (18 * sin(a)),
+            vfx_dot(sx + (int) (30 * cos(a)), sy - vup(26) + (int) (18 * sin(a)),
                     2 + (int) (4 * sin(3.14159265358979 * f) * (1.0 - u * 0.5)),
                     SDL_MapRGB(vulture_screen->format, 255, 250, 225));
         }
@@ -3659,7 +3687,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                     vulture_put_text_shadow(V_FONT_SMALL, zs, vulture_screen,
                                             sx + 10 + (int) (16 * ph)
                                                 + (int) (3 * sin(ph * 9 + k)),
-                                            sy - 66 - (int) (30 * ph),
+                                            sy - vup(66 + 30 * ph),
                                             SDL_MapRGB(vulture_screen->format, c * 170 / 255,
                                                        c * 200 / 255, c),
                                             SDL_MapRGB(vulture_screen->format, 0, 0, 0));
@@ -3668,7 +3696,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                 for (k = 0; k < 3; k++) {
                     double a = now / 300.0 + k * 2.0944;
 
-                    vfx_glowdot(sx + (int) (13 * cos(a)), sy - 62 + (int) (5 * sin(a)),
+                    vfx_glowdot(sx + (int) (13 * cos(a)), sy - vup(62) + (int) (5 * sin(a)),
                                 255, 230, 120, 220);
                 }
             }
@@ -3699,9 +3727,9 @@ vfx_draw(int cx, int cy, int vx, int vy)
 
                     if (al <= 4)
                         continue;
-                    vfx_glowdot(sx - 5, sy - 8 - yy, 255, 225, 140, al);
-                    vfx_glowdot(sx + 5, sy - 8 - yy, 255, 225, 140, al);
-                    vfx_glowdot(sx, sy - 10 - yy, 255, 240, 190, al);
+                    vfx_glowdot(sx - 5, sy - vup(8 + yy), 255, 225, 140, al);
+                    vfx_glowdot(sx + 5, sy - vup(8 + yy), 255, 225, 140, al);
+                    vfx_glowdot(sx, sy - vup(10 + yy), 255, 240, 190, al);
                 }
             }
             for (k3 = 0; k3 < 40; k3++) { /* a spiral of motes climbing */
@@ -3712,7 +3740,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                 if (ph <= 0.0 || ph >= 1.0)
                     continue;
                 px3 = sx + (int) (rr * cos(ang));
-                py3 = sy - 6 + (int) (rr * vfx_flat(0.45) * sin(ang)) - (int) (110 * ph);
+                py3 = sy - vup(6 + 110 * ph) + (int) (rr * vfx_flat(0.45) * sin(ang));
                 al3 = (int) (255 * sin(3.14159265358979 * ph) * (1.0 - age * 0.4));
                 vfx_glowdot(px3, py3, 255, (Uint8) (205 + 40 * (k3 & 1)), 120, al3);
                 vfx_glowdot(px3 + 1, py3 - 1, 255, 250, 210, al3 / 2); /* a bright core */
@@ -3746,15 +3774,15 @@ vfx_draw(int cx, int cy, int vx, int vy)
             for (k2 = 0; k2 < 24; k2++) {
                 double an = 2 * 3.14159265358979 * k2 / 24;
 
-                vfx_glowdot(sx + (int) (rad * cos(an)), sy - 26 + (int) (rad * vfx_flat(0.6) * sin(an)),
+                vfx_glowdot(sx + (int) (rad * cos(an)), sy - vup(26) + (int) (rad * vfx_flat(0.6) * sin(an)),
                             e.r, e.g, e.b, a);
             }
             if (age < 0.35) {
                 int c = (int) (255 * (1.0 - age / 0.35));
 
-                vfx_glowdot(sx, sy - 26, 255, 255, 255, c);
-                vfx_glowdot(sx - 3, sy - 24, 255, 255, 255, c);
-                vfx_glowdot(sx + 3, sy - 28, 255, 255, 255, c);
+                vfx_glowdot(sx, sy - vup(26), 255, 255, 255, c);
+                vfx_glowdot(sx - 3, sy - vup(24), 255, 255, 255, c);
+                vfx_glowdot(sx + 3, sy - vup(28), 255, 255, 255, c);
             }
             continue;
         }
@@ -3812,7 +3840,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
 
             vfx_mover_screen(u.ux, u.uy, cx, cy, vx, vy, &sx, &sy); /* s184 */
             vulture_put_text_shadow(V_FONT_SMALL, e.txt, vulture_screen,
-                                    sx - tw / 2, sy - 104 - (int) (8 * age),
+                                    sx - tw / 2, sy - vup(104) - (int) (8 * age),
                                     SDL_MapRGB(vulture_screen->format, e.r, e.g, e.b),
                                     SDL_MapRGB(vulture_screen->format, 0, 0, 0));
             continue;
@@ -3823,7 +3851,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
         if (e.kind == 1) {
             if (isok(e.x, e.y)) /* s184: with the sprite, mid-step */
                 sx += vtw_ox[e.y][e.x], sy += vtw_oy[e.y][e.x];
-            int ty = sy - 62 - (int) (34 * (1.0 - (1.0 - age) * (1.0 - age)))
+            int ty = sy - vup(62) - (int) (34 * (1.0 - (1.0 - age) * (1.0 - age)))
                      - e.sub * (vulture_get_lineheight(V_FONT_LARGE) + 2); /* s146 */
             int w = vulture_text_length(V_FONT_LARGE, e.txt);
             double dim = age < 0.6 ? 1.0 : 1.0 - (age - 0.6) / 0.4;
@@ -3838,7 +3866,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
             /* s98: soft round droplets (the square dots read as boxes) */
             for (k = 0; k < 10; k++) {
                 int px = sx + (int) (e.vx[k] * ts);
-                int py = sy - 30 + (int) (e.vy[k] * ts + 0.5 * 420.0 * ts * ts);
+                int py = sy - vup(30) + (int) (e.vy[k] * ts + 0.5 * 420.0 * ts * ts);
 
                 vfx_droplet(px, py, k % 3, (int) (255 * (1.0 - age * 0.8)));
             }
@@ -4932,7 +4960,7 @@ vsp_draw_ray(int x, int y, const vsp_cell_t &c, Uint32 now, double t, double dt)
     if (len < 1.0)
         return;
     nx = -hy / len, ny = hx / len; /* across it */
-    py = sy - 28.0;                /* rays fly at chest height */
+    py = sy - 28.0 * vspr_hk();    /* rays fly at chest height (s246: as low as the chests seen from above) */
     ax = sx - hx, ay = py - hy, bx = sx + hx, by = py + hy;
 
     /* its glow on the floor (the light layer adds the real light) */
@@ -5043,10 +5071,10 @@ vsp_draw_expl(int x, int y, const vsp_cell_t &c, Uint32 now, double t)
 
     vsp_screen(x, y, &sx, &sy);
     if (c.type == EXPL_DARK)
-        vsp_blob(sx, sy - 24, 30, 0, 0, 0, 120, false);
-    vsp_blob(sx, sy - 24, 40, s.hr, s.hg, s.hb, (int) (110 * (0.85 + 0.15 * sin(t * 40.0 + x + y))), true);
+        vsp_blob(sx, sy - vup(24), 30, 0, 0, 0, 120, false);
+    vsp_blob(sx, sy - vup(24), 40, s.hr, s.hg, s.hb, (int) (110 * (0.85 + 0.15 * sin(t * 40.0 + x + y))), true);
     if (age < 0.09) /* white-hot for an instant */
-        vsp_blob(sx, sy - 24, 34, 255, 255, 255, (int) (210 * (1.0 - age / 0.09)), true);
+        vsp_blob(sx, sy - vup(24), 34, 255, 255, 255, (int) (210 * (1.0 - age / 0.09)), true);
 }
 
 static void
@@ -5056,11 +5084,11 @@ vsp_draw_small(int x, int y, const vsp_cell_t &c, double t)
 
     vsp_screen(x, y, &sx, &sy);
     if (c.kind == 3) /* a wand's flash */
-        vsp_blob(sx, sy - 26, 20, 170, 200, 255, (int) (90 + 40 * sin(t * 30.0 + x)), true);
+        vsp_blob(sx, sy - vup(26), 20, 170, 200, 255, (int) (90 + 40 * sin(t * 30.0 + x)), true);
     else if (c.kind == 4) /* digging */
-        vsp_blob(sx, sy - 10, 18, 200, 160, 110, 50, true);
+        vsp_blob(sx, sy - vup(10), 18, 200, 160, 110, 50, true);
     else /* resistance sparkle */
-        vsp_blob(sx, sy - 26, 14, 230, 240, 255, (int) (80 + 60 * sin(t * 25.0 + x * 2 + y)), true);
+        vsp_blob(sx, sy - vup(26), 14, 230, 240, 255, (int) (80 + 60 * sin(t * 25.0 + x * 2 + y)), true);
 }
 
 static void
@@ -5892,7 +5920,7 @@ vimp_draw(Uint32 now, double t)
         vsp_screen(f.x, f.y, &sx, &sy);
         if (isok(f.x, f.y)) /* with the sprite, mid-step */
             sx += vtw_ox[f.y][f.x], sy += vtw_oy[f.y][f.x];
-        cx = sx - dx * 8.0, cy = sy - 30.0 - dy * 4.0; /* chest height, the attacker's side */
+        cx = sx - dx * 8.0, cy = sy - 30.0 * vspr_hk() - dy * 4.0; /* chest height, the attacker's side */
         if (dx == 0.0f && dy == 0.0f)
             dx = 1.0f;
         nx = -dy, ny = dx;
@@ -7092,7 +7120,7 @@ vdth_draw(int j, int i, int x, int y)
                 img = f, ix = x - tile->xmod - tile->graphic->w + 1;
         }
         if (d.ghost) { /* it thins away upward */
-            vtx_blit(img, ix, iy - (int) (18 * t), 1.0 - 0.1 * t, 1.0 + 0.15 * t, 0.0, false,
+            vtx_blit(img, ix, iy - vup(18 * t), 1.0 - 0.1 * t, (1.0 + 0.15 * t) * vspr_hk(), 0.0, false,
                      (int) (220 * (1.0 - t)));
             continue;
         }
@@ -7114,6 +7142,11 @@ vdth_draw(int j, int i, int x, int y)
         q[2] = (float) (ix + img->w + dx), q[3] = q[1];
         q[4] = (float) (ix + img->w), q[5] = (float) (iy + img->h);
         q[6] = (float) ix, q[7] = q[5];
+        { /* s246: shorter seen from above */
+            double kb = iy + img->h;
+
+            q[1] = q[3] = (float) (kb - (kb - q[1]) * vspr_hk());
+        }
         vdr_quad_rgb(img, r, q, 255, g, g, al);
         vdr_quad_normal(vulture_get_tile_normal(d.tile, img != tile->graphic), r, q, al);
     }
@@ -7839,7 +7872,7 @@ vtree_draw(int x, int y, int j, int i, int furn)
     gust = 0.55 + 0.45 * sin(tm * 0.31 + ph * 0.7); /* the wind rises and dies down */
     sw = gust * (3.4 * sin(tm * 1.15 + ph) + 1.4 * sin(tm * 2.9 + ph * 1.7));
     r.x = 0, r.y = 0, r.w = t->graphic->w, r.h = t->graphic->h;
-    q[0] = (float) (x + t->xmod + sw), q[1] = (float) (y + t->ymod);
+    q[0] = (float) (x + t->xmod + sw), q[1] = (float) (y + t->ymod + t->graphic->h * (1.0 - vspr_hk())); /* s246 */
     q[2] = (float) (x + t->xmod + t->graphic->w + sw), q[3] = q[1];
     q[4] = (float) (x + t->xmod + t->graphic->w), q[5] = (float) (y + t->ymod + t->graphic->h);
     q[6] = (float) (x + t->xmod), q[7] = q[5];
@@ -7872,35 +7905,35 @@ vlive_furniture(mapdata *md, double t)
             ph = vsp_hash(x, y, 3) * 100.0;
             if (f == V_MISC_FOUNTAIN) {
                 /* the plume shimmers as the water moves through it, and glitters */
-                vsp_blob(sx + (int) (3.0 * sin(t * 1.7 + ph)), sy - 56, 24, 110, 160, 255,
-                         (int) (30 + 16 * sin(t * 4.3 + ph)), true, 0.7);
+                vsp_blob(sx + (int) (3.0 * sin(t * 1.7 + ph)), sy - vup(56), 24, 110, 160, 255,
+                         (int) (30 + 16 * sin(t * 4.3 + ph)), true, 0.7 * vspr_hk());
                 for (k = 0; k < 14; k++) {
                     double s = sin(t * 6.0 + k * 1.7 + ph), a = s > 0.0 ? pow(s, 3.0) : 0.0;
 
                     if (a > 0.05)
                         vsp_blob(sx + (int) ((vsp_hash(x * 7 + k, y, 1) - 0.5) * 56.0),
-                                 sy - 66 + (int) (vsp_hash(x, y * 7 + k, 2) * 24.0), 1.8, 210, 235, 255,
+                                 sy - vup(66 - vsp_hash(x, y * 7 + k, 2) * 24.0), 1.8, 210, 235, 255,
                                  (int) (235 * a), true);
                 }
                 for (k = 0; k < 6; k++) { /* drops falling into the basin */
                     double u = fmod(t / 0.9 + k / 6.0 + ph, 1.0), side = k % 2 ? 1.0 : -1.0;
-                    int px = sx + (int) (side * (20 + 12 * vsp_hash(x, y, k))), py = sy - 48 + (int) (30 * u * u);
+                    int px = sx + (int) (side * (20 + 12 * vsp_hash(x, y, k))), py = sy - vup(48 - 30 * u * u);
 
                     vsp_blob(px, py, 1.6, 175, 215, 255, (int) (230 * (1.0 - u)), true);
                 }
-                vsp_blob(sx, sy - 16, 22, 120, 170, 255, (int) (18 + 14 * sin(t * 3.0 + ph)), true, vfx_flat(0.35));
+                vsp_blob(sx, sy - vup(16), 22, 120, 170, 255, (int) (18 + 14 * sin(t * 3.0 + ph)), true, vfx_flat(0.35));
             } else if (f == V_MISC_SINK) { /* the tap drips */
                 double u = fmod(t / 1.7 + ph, 1.0);
 
                 if (u < 0.5)
-                    vsp_blob(sx + 2, sy - 40, 0.6 + 1.6 * u, 180, 215, 255, 200, true);
+                    vsp_blob(sx + 2, sy - vup(40), 0.6 + 1.6 * u, 180, 215, 255, 200, true);
                 else if (u < 0.62)
-                    vsp_blob(sx + 2, sy - 40 + (int) (12 * (u - 0.5) / 0.12), 1.4, 180, 215, 255, 220, true);
+                    vsp_blob(sx + 2, sy - vup(40 - 12 * (u - 0.5) / 0.12), 1.4, 180, 215, 255, 220, true);
                 else if (u < 0.85) {
                     double w = (u - 0.62) / 0.23;
 
                     for (k = 0; k < 6; k++)
-                        vsp_blob(sx + 2 + (int) (cos(k * 1.047) * 7 * w), sy - 28 + (int) (sin(k * 1.047) * 2.5 * w),
+                        vsp_blob(sx + 2 + (int) (cos(k * 1.047) * 7 * w), sy - vup(28) + (int) (sin(k * 1.047) * 2.5 * w),
                                  1.0, 170, 205, 255, (int) (150 * (1.0 - w)), true);
                 }
             } else if (f == V_MISC_ALTAR) { /* incense curls up */
@@ -7908,7 +7941,7 @@ vlive_furniture(mapdata *md, double t)
                     double u = fmod(t / 3.4 + k * 0.2 + ph, 1.0);
                     int px = sx + (int) (sin(t * 1.3 + k * 2.1) * 9.0 * u + (vsp_hash(x, y, k) - 0.5) * 10.0);
 
-                    vsp_blob(px, sy - 40 - (int) (u * 70.0), 3.0 + 8.0 * u, 175, 185, 205,
+                    vsp_blob(px, sy - vup(40 + u * 70.0), 3.0 + 8.0 * u, 175, 185, 205,
                              (int) (80 * sin(3.14159265 * u)), false);
                 }
             } else if (f == V_MISC_GRAVE) { /* a low mist creeps about it */
@@ -7923,14 +7956,14 @@ vlive_furniture(mapdata *md, double t)
                     double s = sin(t * 1.6 + k * 2.3 + ph), a = s > 0.0 ? pow(s, 14.0) : 0.0;
 
                     if (a > 0.05)
-                        vsp_blob(sx + (k ? 22 : -18), sy - (k ? 66 : 60), 2.0, 255, 225, 140, (int) (230 * a), true);
+                        vsp_blob(sx + (k ? 22 : -18), sy - vup(k ? 66 : 60), 2.0, 255, 225, 140, (int) (230 * a), true);
                 }
             } else { /* a tree drops a leaf now and then */
                 double c = t / 2.6 + ph, u = fmod(c, 1.0);
                 int leaf = (int) floor(c), lx = sx + (int) ((vsp_hash(x, y, leaf) - 0.5) * 40.0);
 
                 if (u < 0.7)
-                    vsp_blob(lx + (int) (8.0 * sin(u * 12.0 + ph)), sy - 60 + (int) (64.0 * u / 0.7), 1.4, 70, 140,
+                    vsp_blob(lx + (int) (8.0 * sin(u * 12.0 + ph)), sy - vup(60 - 64.0 * u / 0.7), 1.4, 70, 140,
                              60, 220, false);
                 else
                     vsp_blob(lx + (int) (8.0 * sin(8.4 + ph)), sy + 4, 1.4, 70, 140, 60,
@@ -11752,7 +11785,7 @@ vghost_draw(int j, int i, int x, int y)
                     flip = false;
             }
             gs = vghost_surface(img, g.tile * 2 + (flip ? 1 : 0));
-            vtx_blit(gs ? gs : img, dx, y + tl->ymod, 1.0, 1.0, 0.0, false, a >= 255.0 ? 254 : (int) a);
+            vtx_blit(gs ? gs : img, dx, y + tl->ymod, 1.0, vspr_hk(), 0.0, false, a >= 255.0 ? 254 : (int) a);
             if (g.t_lost && now - g.t_lost < 350 && gs) /* settling: its colour drains out */
                 vtx_blit(img, dx, y + tl->ymod, 1.0, 1.0, 0.0, false,
                          (int) (254.0 * (1.0 - (now - g.t_lost) / 350.0)));
@@ -13533,8 +13566,8 @@ vtele_draw(int cx, int cy, int vx, int vy)
                             (int) (150 + 90 * sin(t * 6.0 - k * 0.8)));
             }
             vfx_square_screen(m->mx, m->my, cx, cy, vx, vy, &sx, &sy);
-            vfx_glowdot(sx, sy - 70, r, g, b, (int) (200 + 55 * sin(t * 8.0))); /* a warning spark */
-            vfx_glowdot(sx, sy - 76, r, g, b, (int) (160 + 55 * sin(t * 8.0)));
+            vfx_glowdot(sx, sy - vup(70), r, g, b, (int) (200 + 55 * sin(t * 8.0))); /* a warning spark */
+            vfx_glowdot(sx, sy - vup(76), r, g, b, (int) (160 + 55 * sin(t * 8.0)));
         } else if (at == AT_GAZE && !m->mpeaceful && !m->mtame && m->mcansee
                    && !m->msleeping && couldsee(m->mx, m->my)) { /* an eye ring */
             int k;
@@ -13543,7 +13576,7 @@ vtele_draw(int cx, int cy, int vx, int vy)
             for (k = 0; k < 10; k++) {
                 double a = k * 0.628 + t * 1.5;
 
-                vfx_glowdot(sx + (int) (14 * cos(a)), sy - 70 + (int) (6 * sin(a)), r, g, b, 160);
+                vfx_glowdot(sx + (int) (14 * cos(a)), sy - vup(70) + (int) (6 * sin(a)), r, g, b, 160);
             }
         }
     }
@@ -21637,7 +21670,7 @@ vcond_draw(void)
                        vhp.sy * pps, vhp.deg, false, ta);
         vtx_tint = -1;
     }
-    hx = ppx, hy = ppy + (vcond_top(vhp.tile) + 5 + vbob_offset(u.ux, u.uy)) * pps;
+    hx = ppx, hy = ppy + (vcond_top(vhp.tile) * vspr_hk() + 5 + vbob_offset(u.ux, u.uy)) * pps; /* s246 */
     for (k = 0; k < 3; k++) { /* things circling your head: behind it dimmer */
         double a = t * 3.2 + k * 2.0944, sn = sin(a);
 
@@ -22160,6 +22193,8 @@ levelwin::draw()
                                                &ty);
                         int ha = 255;
 
+                        ys *= vspr_hk(); /* s246: shorter seen from above */
+
                         if (u_at(j, i)) { /* s193: how you were drawn, for vcond_draw */
                             if (Invis && !See_invisible)
                                 ha = 150; /* invisible: faint (110 was too faint to read) */
@@ -22194,7 +22229,9 @@ levelwin::draw()
                     if (iflags.hilite_pet
                         && map_data->get_glyph(MAP_PET, j, i))
                         vulture_put_img(
-                            tx + cur_tile->xmod, ty + cur_tile->ymod - 10,
+                            tx + cur_tile->xmod,
+                            ty + cur_tile->ymod - 10
+                                + (cur_tile->graphic ? (int) (cur_tile->graphic->h * (1.0 - vspr_hk())) : 0),
                             vulture_get_tile(V_MISC_HILITE_PET)->graphic);
                 } else if (!vghost_list.empty()) {
                     vghost_draw(j, i, x, y); /* s221: last seen here */
