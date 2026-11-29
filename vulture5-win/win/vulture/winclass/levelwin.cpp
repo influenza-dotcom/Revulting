@@ -333,6 +333,10 @@ static short vtw_ox[ROWNO][COLNO], vtw_oy[ROWNO][COLNO];
 static short vtw_hz[ROWNO][COLNO]; /* s249: the hop - a height (px up), apart from the ground covered */
 static bool vtw_hold = false;      /* probe: s249 a step held part way */
 static bool vtw_oldway = false;    /* probe: s249 the billboard on its square, as before - to compare */
+static signed char vtw_slx[ROWNO][COLNO], vtw_sly[ROWNO][COLNO]; /* s250: drawn at the turn of this square
+                                                                     (from its own) - the one it is nearest now */
+static unsigned char vtw_guest[ROWNO][COLNO]; /* s250: how many movers are drawn at this square's turn */
+static unsigned char vtw_done[ROWNO][COLNO];  /* s250: the creature on this square was drawn this frame */
 static signed char vtw_face[ROWNO][COLNO];
 static int vtw_gx = 0, vtw_gy = 0;
 static int vtw_last_vx = -1, vtw_last_vy = -1;
@@ -418,6 +422,8 @@ vtw_prepare(int vx, int vy)
     memset(vtw_ox, 0, sizeof vtw_ox);
     memset(vtw_oy, 0, sizeof vtw_oy);
     memset(vtw_hz, 0, sizeof vtw_hz); /* s249 */
+    memset(vtw_slx, 0, sizeof vtw_slx), memset(vtw_sly, 0, sizeof vtw_sly); /* s250 */
+    memset(vtw_guest, 0, sizeof vtw_guest), memset(vtw_done, 0, sizeof vtw_done);
     memset(vtw_face, 0, sizeof vtw_face);
     memset(vtw_mv, 0, sizeof vtw_mv);
     vtw_te = 1.0;
@@ -551,6 +557,17 @@ vtw_prepare(int vx, int vy)
             vtw_hz[y][x] = (short) floor(hopk * (vtw_linear ? 2.5 : 6.0) /* s147: was 5 / 12 */
                                              * sin(3.14159265358979 * (te < 0.8 ? te / 0.8 : 1.0))
                                          + 0.5);
+            { /* s250: drawn at the turn of the square it is nearest to now, not always the one it went to:
+                 stepping up the screen it was drawn before the square it left, whose stairs, altar or
+                 wall then covered it; stepping down, over what stands in front of where it was */
+                int sx2 = (int) floor(dx * (1.0 - te) + 0.5), sy2 = (int) floor(dy * (1.0 - te) + 0.5);
+
+                if ((sx2 || sy2) && isok(x + sx2, y + sy2)) {
+                    vtw_slx[y][x] = (signed char) sx2, vtw_sly[y][x] = (signed char) sy2;
+                    if (vtw_guest[y + sy2][x + sx2] < 255)
+                        vtw_guest[y + sy2][x + sx2]++;
+                }
+            }
             vtw_mv[y][x] = 1;
         }
     }
@@ -10263,7 +10280,7 @@ vtwp_probe_tick(Uint32 now)
     vtwp_probe_t = SDL_GetTicks();
     vtwp_probe_n++;
     if (n == 0) { /* a free square next to you, to step to */
-        static const int dd[8][2] = { { 1, 0 }, { 0, 1 }, { 1, 1 }, { -1, 0 }, { 0, -1 }, { -1, -1 }, { 1, -1 }, { -1, 1 } };
+        static const int dd[8][2] = { { -1, 0 }, { 0, -1 }, { -1, -1 }, { 1, 0 }, { 0, 1 }, { 1, 1 }, { 1, -1 }, { -1, 1 } };
 
         ax = u.ux, ay = u.uy, bx = by = 0;
         for (d = 0; d < 8 && !bx; d++) {
@@ -22428,6 +22445,194 @@ vcond_draw(void)
         }
 }
 
+/*
+ * IMPLEMENTATION_LOG s250: step 5 of the map for the creature on (j, i), whose
+ * square's middle is (x, y) on the iso picture - drawn at the turn of the
+ * square it is nearest to now (vtw_slx / vtw_sly), which mid-step may be
+ * the one it left.
+ */
+static void
+vmon_draw(mapdata *map_data, int j, int i, int x, int y, int map_mon, int map_centre_x, int map_centre_y,
+          int view_x, int view_y)
+{
+    vulture_tile *cur_tile = vulture_get_tile(map_mon);
+
+    if (!cur_tile)
+        return;
+    vulture_persp_billboard((float) x, (float) y);
+    {
+    /* s75: slide between squares, face the way it went */
+    int tz = vup(vbob_offset(j, i) - vtw_hz[i][j]); /* s249: how high it is drawn (px, + down) */
+    int tx = x + vtw_ox[i][j],
+        ty = y + vtw_oy[i][j] + tz; /* s82 */
+    int gy;                       /* s249: the ground under it - its billboard's anchor */
+    double xs = 1.0, ys = 1.0, deg = 0.0;
+    bool red = false;
+
+    if (vfx_shadows && cur_tile->graphic) { /* s158: a shadow on the floor */
+        struct monst *sm = m_at(j, i);
+        int sw = cur_tile->graphic->w * 3 / 5;
+        bool up = sm && (is_flyer(sm->data) || is_floater(sm->data));
+
+        if (sw < 18)
+            sw = 18;
+        vulture_persp_floor(); /* s235: on the floor */
+        vshadow(tx, ty - tz + 3, up ? sw * 3 / 4 : sw,
+                up ? 90 : 150); /* s249: on the ground, as it hops */
+        vulture_persp_billboard((float) x, (float) y);
+    }
+
+    /* s79: squash & stretch + lean while stepping */
+    if (vtw_mv[i][j]) {
+        /* s147: a soft stretch while moving and a settle
+           spread over the last third (the old 26% squash in
+           the final 24 ms showed as a one-frame pop); runs
+           and held keys get less, so they read as walking */
+        double te = vtw_te, a = vtw_linear ? 0.45 : 1.0, sq = 1.0, st = 1.0;
+        struct monst *wm = m_at(j, i); /* s151: weight */
+        int wf = wm ? vheft_mon(wm->data) : 2;
+
+        if (wf >= 4)
+            sq = 1.6, st = 0.4; /* heavy: barely lifts, lands hard */
+        else if (wf <= 1)
+            sq = 0.7, st = 1.4; /* light: springy */
+        ys = 1.0 + a * st * 0.05 * sin(3.14159265358979 * (te < 0.7 ? te / 0.7 : 1.0));
+        if (te > 0.62)
+            ys -= a * sq * 0.07 * sin(3.14159265358979 * (te - 0.62) / 0.38);
+        xs = 1.0 / pow(ys, 0.7);
+        deg = vtw_face[i][j] * 5.0 * a * sin(3.14159265358979 * te);
+    } else {
+        vfx_breathe(j, i, &xs, &ys); /* s85 */
+        { /* s162: stunned or confused, it sways */
+            struct monst *wm2 = m_at(j, i);
+
+            if (wm2 && (wm2->mstun || wm2->mconf) && !wm2->msleeping) {
+                double tt2 = SDL_GetTicks() / 1000.0;
+
+                deg += (wm2->mstun ? 9.0 : 6.0) * sin(tt2 * (wm2->mstun ? 5.0 : 3.3) + j);
+                tx += (int) (2.0 * sin(tt2 * 2.7 + i));
+            } else if (u_at(j, i) && (Stunned || Confusion)) { /* s193: you too */
+                double tt2 = SDL_GetTicks() / 1000.0;
+
+                deg += (Stunned ? 9.0 : 6.0) * sin(tt2 * (Stunned ? 5.0 : 3.3) + j);
+                tx += (int) (2.0 * sin(tt2 * 2.7 + i));
+            }
+        }
+    }
+    vanim_xform(j, i, &tx, &ty, &xs, &ys, &deg, &red);
+    gy = ty - tz;
+    if (vtw_oldway) /* probe: as before */
+        vulture_persp_billboard((float) x, (float) y);
+    else
+        vulture_persp_billboard((float) tx, (float) gy); /* s249: stood where it is on the ground */
+    if (u_at(j, i)) /* s216: down the stairs, up them, dropping in */
+        ty += vstair_hero_dy();
+    { /* s206: it turns in depth, watches you, fidgets */
+        int face = vlife_apply(j, i, map_mon, vtw_face[i][j], vtw_mv[i][j] != 0, tx, &xs, &ys, &deg,
+                               &ty);
+        int ha = 255;
+
+        ys *= vspr_hk(); /* s246: shorter seen from above */
+
+        if (u_at(j, i)) { /* s193: how you were drawn, for vcond_draw */
+            if (Invis && !See_invisible)
+                ha = 150; /* invisible: faint (110 was too faint to read) */
+            vhp.ok = true, vhp.tile = map_mon, vhp.x = tx, vhp.y = gy, vhp.hz = ty - gy; /* s249 */
+            vhp.face = face, vhp.sx = xs, vhp.sy = ys, vhp.deg = deg;
+        }
+        if (ha >= 255) /* s213: mirrored in the water in front of it */
+            vrefl_draw(map_data, j, i, map_mon, face, tx, ty, xs, ys, map_centre_x, map_centre_y,
+                       view_x, view_y);
+        vrim_j = j, vrim_i = i; /* s239: it catches the light on its edge */
+        vtw_put_tile_x(tx, ty, map_mon, face, xs, ys, deg, red, ha);
+        vrim_j = vrim_i = -1;
+        if (!u_at(j, i)) { /* s210: what the walls in front of it may hide */
+            struct monst *om = m_at(j, i);
+            vxr_mon_t mr;
+
+            mr.tile = map_mon, mr.face = face, mr.tx = tx, mr.ty = ty, mr.seq = ++vxr_seq;
+            mr.ax = tx, mr.ay = gy; /* s249 */
+            mr.xs = xs, mr.ys = ys, mr.deg = deg;
+            if (om && !DEADMONSTER(om) && canspotmon(om)) {
+                if (om->mtame)
+                    mr.r = 120, mr.g = 235, mr.b = 120;
+                else if (om->mpeaceful)
+                    mr.r = 245, mr.g = 215, mr.b = 95;
+                else
+                    mr.r = 255, mr.g = 85, mr.b = 65;
+            } else {
+                mr.r = 205, mr.g = 205, mr.b = 215;
+            }
+            vxr_mons.push_back(mr);
+        }
+    }
+    if (iflags.hilite_pet
+        && map_data->get_glyph(MAP_PET, j, i))
+        vulture_put_img(
+            tx + cur_tile->xmod,
+            ty + cur_tile->ymod - 10
+                + (cur_tile->graphic ? (int) (cur_tile->graphic->h * (1.0 - vspr_hk())) : 0),
+            vulture_get_tile(V_MISC_HILITE_PET)->graphic);
+    }
+    vulture_persp_billboard((float) x, (float) y); /* s249: back on its square */
+    vtw_done[i][j] = 1;
+}
+
+/* what the map shows on (j, i): the creature - or you, invisible and not
+   seeing yourself (s193), drawn faint */
+static int
+vmon_glyph(mapdata *md, int j, int i)
+{
+    int g = md->get_glyph(MAP_MON, j, i);
+
+    if (g == V_TILE_NONE && u_at(j, i) && Invis && !canspotself())
+        g = MONSTER_TO_VTILE(u.umonnum);
+    return g;
+}
+
+/* s250: the creatures mid-step nearest (j, i) now, drawn at its turn */
+static void
+vtw_guests_draw(mapdata *md, int j, int i, int x, int y, int cx, int cy, int vx, int vy)
+{
+    int dj, di;
+
+    if (!vtw_guest[i][j] || vtw_oldway)
+        return;
+    for (di = -VTW_REACH; di <= VTW_REACH; di++)
+        for (dj = -VTW_REACH; dj <= VTW_REACH; dj++) {
+            int mj = j + dj, mi = i + di, gx, gy, mon;
+
+            if ((!dj && !di) || !isok(mj, mi) || vtw_done[mi][mj] || mj + vtw_slx[mi][mj] != j
+                || mi + vtw_sly[mi][mj] != i)
+                continue;
+            if ((mon = vmon_glyph(md, mj, mi)) == V_TILE_NONE || !vulture_get_tile(mon))
+                continue;
+            vtw_proj(mj - j, mi - i, &gx, &gy); /* its own square's middle, from this one's */
+            vmon_draw(md, mj, mi, x + gx, y + gy, mon, cx, cy, vx, vy);
+        }
+}
+
+/* s250: a mover whose square of the moment was never drawn (off the edge of
+   what is drawn): drawn now, over the map, rather than not at all */
+static void
+vtw_strays_draw(mapdata *md, int cx, int cy, int vx, int vy)
+{
+    std::map<unsigned, vtw_ent>::iterator it;
+
+    if (vtw_oldway)
+        return;
+    for (it = vtw_cur.begin(); it != vtw_cur.end(); ++it) {
+        int j = it->second.x, i = it->second.y, sx, sy, mon;
+
+        if (!isok(j, i) || vtw_done[i][j] || (!vtw_slx[i][j] && !vtw_sly[i][j]))
+            continue;
+        if ((mon = vmon_glyph(md, j, i)) == V_TILE_NONE || !vulture_get_tile(mon))
+            continue;
+        vtw_proj(j - vx, i - vy, &sx, &sy);
+        vmon_draw(md, j, i, cx + sx, cy + sy, mon, cx, cy, vx, vy);
+    }
+}
+
 bool
 levelwin::draw()
 {
@@ -22863,134 +23068,29 @@ levelwin::draw()
                     vxr_mons.push_back(mr);
                 }
 
-                /* 5. Monsters */
+                /* 5. Monsters (s250: a creature mid-step is drawn at the turn of the square
+                   it is nearest to now - those nearest this one, then its own if it is here) */
                 /* s193: invisible and not seeing it, the game shows nothing
                    where you stand - you know where you are: drawn faint */
                 if (map_mon == V_TILE_NONE && u_at(j, i) && Invis && !canspotself())
                     map_mon = MONSTER_TO_VTILE(u.umonnum);
+                vtw_guests_draw(map_data, j, i, x, y, map_centre_x, map_centre_y, view_x, view_y); /* s250 */
                 if ((cur_tile = vulture_get_tile(map_mon)) != NULL) {
-                    /* s75: slide between squares, face the way it went */
-                    int tz = vup(vbob_offset(j, i) - vtw_hz[i][j]); /* s249: how high it is drawn (px, + down) */
-                    int tx = x + vtw_ox[i][j],
-                        ty = y + vtw_oy[i][j] + tz; /* s82 */
-                    int gy;                       /* s249: the ground under it - its billboard's anchor */
-                    double xs = 1.0, ys = 1.0, deg = 0.0;
-                    bool red = false;
-
-                    if (vfx_shadows && cur_tile->graphic) { /* s158: a shadow on the floor */
-                        struct monst *sm = m_at(j, i);
-                        int sw = cur_tile->graphic->w * 3 / 5;
-                        bool up = sm && (is_flyer(sm->data) || is_floater(sm->data));
-
-                        if (sw < 18)
-                            sw = 18;
-                        vulture_persp_floor(); /* s235: on the floor */
-                        vshadow(tx, ty - tz + 3, up ? sw * 3 / 4 : sw,
-                                up ? 90 : 150); /* s249: on the ground, as it hops */
-                        vulture_persp_billboard((float) x, (float) y);
-                    }
-
-                    /* s79: squash & stretch + lean while stepping */
-                    if (vtw_mv[i][j]) {
-                        /* s147: a soft stretch while moving and a settle
-                           spread over the last third (the old 26% squash in
-                           the final 24 ms showed as a one-frame pop); runs
-                           and held keys get less, so they read as walking */
-                        double te = vtw_te, a = vtw_linear ? 0.45 : 1.0, sq = 1.0, st = 1.0;
-                        struct monst *wm = m_at(j, i); /* s151: weight */
-                        int wf = wm ? vheft_mon(wm->data) : 2;
-
-                        if (wf >= 4)
-                            sq = 1.6, st = 0.4; /* heavy: barely lifts, lands hard */
-                        else if (wf <= 1)
-                            sq = 0.7, st = 1.4; /* light: springy */
-                        ys = 1.0 + a * st * 0.05 * sin(3.14159265358979 * (te < 0.7 ? te / 0.7 : 1.0));
-                        if (te > 0.62)
-                            ys -= a * sq * 0.07 * sin(3.14159265358979 * (te - 0.62) / 0.38);
-                        xs = 1.0 / pow(ys, 0.7);
-                        deg = vtw_face[i][j] * 5.0 * a * sin(3.14159265358979 * te);
-                    } else {
-                        vfx_breathe(j, i, &xs, &ys); /* s85 */
-                        { /* s162: stunned or confused, it sways */
-                            struct monst *wm2 = m_at(j, i);
-
-                            if (wm2 && (wm2->mstun || wm2->mconf) && !wm2->msleeping) {
-                                double tt2 = SDL_GetTicks() / 1000.0;
-
-                                deg += (wm2->mstun ? 9.0 : 6.0) * sin(tt2 * (wm2->mstun ? 5.0 : 3.3) + j);
-                                tx += (int) (2.0 * sin(tt2 * 2.7 + i));
-                            } else if (u_at(j, i) && (Stunned || Confusion)) { /* s193: you too */
-                                double tt2 = SDL_GetTicks() / 1000.0;
-
-                                deg += (Stunned ? 9.0 : 6.0) * sin(tt2 * (Stunned ? 5.0 : 3.3) + j);
-                                tx += (int) (2.0 * sin(tt2 * 2.7 + i));
-                            }
-                        }
-                    }
-                    vanim_xform(j, i, &tx, &ty, &xs, &ys, &deg, &red);
-                    gy = ty - tz;
-                    if (vtw_oldway) /* probe: as before */
-                        vulture_persp_billboard((float) x, (float) y);
-                    else
-                        vulture_persp_billboard((float) tx, (float) gy); /* s249: stood where it is on the ground */
-                    if (u_at(j, i)) /* s216: down the stairs, up them, dropping in */
-                        ty += vstair_hero_dy();
-                    { /* s206: it turns in depth, watches you, fidgets */
-                        int face = vlife_apply(j, i, map_mon, vtw_face[i][j], vtw_mv[i][j] != 0, tx, &xs, &ys, &deg,
-                                               &ty);
-                        int ha = 255;
-
-                        ys *= vspr_hk(); /* s246: shorter seen from above */
-
-                        if (u_at(j, i)) { /* s193: how you were drawn, for vcond_draw */
-                            if (Invis && !See_invisible)
-                                ha = 150; /* invisible: faint (110 was too faint to read) */
-                            vhp.ok = true, vhp.tile = map_mon, vhp.x = tx, vhp.y = gy, vhp.hz = ty - gy; /* s249 */
-                            vhp.face = face, vhp.sx = xs, vhp.sy = ys, vhp.deg = deg;
-                        }
-                        if (ha >= 255) /* s213: mirrored in the water in front of it */
-                            vrefl_draw(map_data, j, i, map_mon, face, tx, ty, xs, ys, map_centre_x, map_centre_y,
-                                       view_x, view_y);
-                        vrim_j = j, vrim_i = i; /* s239: it catches the light on its edge */
-                        vtw_put_tile_x(tx, ty, map_mon, face, xs, ys, deg, red, ha);
-                        vrim_j = vrim_i = -1;
-                        if (!u_at(j, i)) { /* s210: what the walls in front of it may hide */
-                            struct monst *om = m_at(j, i);
-                            vxr_mon_t mr;
-
-                            mr.tile = map_mon, mr.face = face, mr.tx = tx, mr.ty = ty, mr.seq = ++vxr_seq;
-                            mr.ax = tx, mr.ay = gy; /* s249 */
-                            mr.xs = xs, mr.ys = ys, mr.deg = deg;
-                            if (om && !DEADMONSTER(om) && canspotmon(om)) {
-                                if (om->mtame)
-                                    mr.r = 120, mr.g = 235, mr.b = 120;
-                                else if (om->mpeaceful)
-                                    mr.r = 245, mr.g = 215, mr.b = 95;
-                                else
-                                    mr.r = 255, mr.g = 85, mr.b = 65;
-                            } else {
-                                mr.r = 205, mr.g = 205, mr.b = 215;
-                            }
-                            vxr_mons.push_back(mr);
-                        }
-                    }
-                    if (iflags.hilite_pet
-                        && map_data->get_glyph(MAP_PET, j, i))
-                        vulture_put_img(
-                            tx + cur_tile->xmod,
-                            ty + cur_tile->ymod - 10
-                                + (cur_tile->graphic ? (int) (cur_tile->graphic->h * (1.0 - vspr_hk())) : 0),
-                            vulture_get_tile(V_MISC_HILITE_PET)->graphic);
-                    vulture_persp_billboard((float) x, (float) y); /* s249: back on its square */
+                    if (vtw_oldway || (!vtw_slx[i][j] && !vtw_sly[i][j])) /* s250: nearest its own square now */
+                        vmon_draw(map_data, j, i, x, y, map_mon, map_centre_x, map_centre_y, view_x, view_y);
                 } else if (!vghost_list.empty()) {
                     vghost_draw(j, i, x, y); /* s221: last seen here */
                 }
+                vulture_persp_billboard((float) x, (float) y);
 
                 /* s78 / s204: a slain monster falling over */
                 vdth_draw(j, i, x, y);
 
                 /* 6. Effects (s198: a ray is drawn as light by vsp_draw; an explosion pops) */
                 vsp_put_special(x, y, j, i, map_data->get_glyph(MAP_SPECIAL, j, i));
+            } else if (vtw_guest[i][j]) { /* s250: unmapped, but a creature stepping out of it is nearest it */
+                vtw_guests_draw(map_data, j, i, x, y, map_centre_x, map_centre_y, view_x, view_y);
+                vulture_persp_billboard((float) x, (float) y);
             }
 
             /* 7. South & East walls (s209: see-through round you when you
@@ -23010,6 +23110,7 @@ levelwin::draw()
             vrock_draw(map_data, j, i, x, y, nsx, nsy, nex, ney, maptile_wall); /* s215, s218: its block - faces, top */
         }
     }
+    vtw_strays_draw(map_data, map_centre_x, map_centre_y, view_x, view_y); /* s250 */
 
     /* draw object highlights if requested */
     if (vulture_map_highlight_objects) {

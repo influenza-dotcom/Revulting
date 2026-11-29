@@ -5415,6 +5415,31 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   (turned 30) still sit on their creatures.
   Image: deliverables/screens/s249_steps_at_angles.png.
 
+### 250. A creature mid-step is drawn in the order of the square it is nearest
+
+- Seen in 249's probe; the user: "fix it obviously".  A creature mid-step
+  was drawn at its NEW square's turn of the painter's order.  Stepping up
+  the screen, that square comes before the one it left, so whatever stands
+  on the square it left (the stairs you start on, an altar, a fountain, a
+  wall block) was drawn over it: for the first frames of the step it
+  vanished behind them.  Stepping down the screen it was drawn over what
+  stands in front of where it still was.
+- vtw_prepare gives each mover a slot - the square it is nearest to now,
+  its square plus round((source - square) * (1 - te)) - kept as an offset
+  (vtw_slx / vtw_sly) with a count per slot square (vtw_guest).  Step 5 of
+  the map is now vmon_draw (the block as it was, a function: the creature
+  on (j, i) at its own square's middle).  At each square's turn the movers
+  slotted there (vtw_guests_draw, its middle from vtw_proj) are drawn, then
+  its own creature if its slot is its own square.  An unmapped square still
+  draws its guests (a creature stepping out of the dark); a mover whose
+  slot square was not drawn at all (off the edge) is drawn after the map
+  rather than lost (vtw_strays_draw).
+- Probe VULTURE_SELFTEST_TWEEN now steps up the screen first: from the
+  stairs, the old order hid the hero at the step's start at 23 and 70
+  degrees, turned 0 and 30; now the start matches standing still.  Stepping
+  down still matches.  COND, XRAY and LIFE draw as before.
+  Image: deliverables/screens/s250_step_behind_stairs.png.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.
