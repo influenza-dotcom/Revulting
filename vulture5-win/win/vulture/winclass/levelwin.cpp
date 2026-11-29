@@ -330,6 +330,9 @@ static d_level vtw_snap_lev = { -1, -1 };
 static bool vtw_pending = false, vtw_animating = false;
 static double vtw_t = 1.0;
 static short vtw_ox[ROWNO][COLNO], vtw_oy[ROWNO][COLNO];
+static short vtw_hz[ROWNO][COLNO]; /* s249: the hop - a height (px up), apart from the ground covered */
+static bool vtw_hold = false;      /* probe: s249 a step held part way */
+static bool vtw_oldway = false;    /* probe: s249 the billboard on its square, as before - to compare */
 static signed char vtw_face[ROWNO][COLNO];
 static int vtw_gx = 0, vtw_gy = 0;
 static int vtw_last_vx = -1, vtw_last_vy = -1;
@@ -348,6 +351,50 @@ vtw_proj(int a, int b, int *sx, int *sy)
     v_rot(a, b, 4 - vulture_view_rot, &va, &vb);
     *sx = V_MAP_XMOD * (va - vb);
     *sy = V_MAP_YMOD * (va + vb);
+}
+
+/*
+ * IMPLEMENTATION_LOG s249: the steps' slides through the camera.  The user:
+ * "the tweens fuck up with different angles".  A creature mid-step was
+ * drawn as a billboard standing on its NEW square, pushed back by the
+ * step's offset in the art's own picture - turned or tilted that is not
+ * the way between the squares: the sprite slid off its shadow (the shadow
+ * is laid on the floor through the camera) and from the words over it,
+ * then snapped into place, and the hero walking slid off the middle of the
+ * screen while the floor glided under it.  Now the billboard stands where
+ * the creature is on the ground (its square plus the step's, the lunge's
+ * and the flinch's ground offsets) and only its height (the hop, a float's
+ * bob, the stairs) is drawn up from there - shorter seen from above (s246).
+ * The words and blows over it, the hero's conditions (vcond), the x-ray
+ * outline (vxr) and a rolling boulder take the same anchor; which way a
+ * creature faces, leans and flinches is the way it went on the screen.
+ */
+static float vpp_tilt(void);
+
+/* an iso step (du, dv) on the ground as the camera shows it - turned and
+   tilted, without the perspective (screen px); as it is at the usual view */
+static void
+vscr_step(double du, double dv, double *sx, double *sy)
+{
+    double a, c, s;
+
+    if (!vulture_persp_live()) {
+        *sx = du, *sy = dv;
+        return;
+    }
+    a = vulture_view_yaw * 3.14159265358979 / 180.0, c = cos(a), s = sin(a);
+    *sx = c * du + s * dv * 56.0 / 22.0;
+    *sy = (c * dv * 56.0 / 22.0 - s * du) * sin(vpp_tilt() * 3.14159265358979 / 180.0);
+}
+
+/* +1 if that step goes right on the screen, else -1 */
+static double
+vscr_sign(double du, double dv)
+{
+    double qx, qy;
+
+    vscr_step(du, dv, &qx, &qy);
+    return qx >= 0.0 ? 1.0 : -1.0;
 }
 
 static void
@@ -370,6 +417,7 @@ vtw_prepare(int vx, int vy)
 
     memset(vtw_ox, 0, sizeof vtw_ox);
     memset(vtw_oy, 0, sizeof vtw_oy);
+    memset(vtw_hz, 0, sizeof vtw_hz); /* s249 */
     memset(vtw_face, 0, sizeof vtw_face);
     memset(vtw_mv, 0, sizeof vtw_mv);
     vtw_te = 1.0;
@@ -405,10 +453,15 @@ vtw_prepare(int vx, int vy)
                 vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "glide %d,%d squares\n", dx, dy);
             moved = true;
             vtw_proj(dx, dy, &sx, &sy);
-            if (sx > 0)
-                it->second.face = 1;
-            else if (sx < 0)
-                it->second.face = -1;
+            {
+                double qx, qy;
+
+                vscr_step(sx, sy, &qx, &qy); /* s249: the way it went on the screen, the camera turned */
+                if (qx > 0.5)
+                    it->second.face = 1;
+                else if (qx < -0.5)
+                    it->second.face = -1;
+            }
         }
     }
     if (snap_ok && vtw_snap_vx >= 0 && (vx != vtw_snap_vx || vy != vtw_snap_vy)
@@ -494,9 +547,10 @@ vtw_prepare(int vx, int vy)
 
                 hopk = hf <= 0 ? 1.4 : hf == 1 ? 1.2 : hf == 2 ? 1.0 : hf <= 4 ? 0.6 : 0.3;
             }
-            vtw_oy[y][x] = (short) ((1.0 - te) * sy
-                                    - hopk * (vtw_linear ? 2.5 : 6.0) /* s147: was 5 / 12 */
-                                      * sin(3.14159265358979 * (te < 0.8 ? te / 0.8 : 1.0)));
+            vtw_oy[y][x] = (short) floor((1.0 - te) * sy + 0.5); /* s249: the ground covered; the hop apart */
+            vtw_hz[y][x] = (short) floor(hopk * (vtw_linear ? 2.5 : 6.0) /* s147: was 5 / 12 */
+                                             * sin(3.14159265358979 * (te < 0.8 ? te / 0.8 : 1.0))
+                                         + 0.5);
             vtw_mv[y][x] = 1;
         }
     }
@@ -2017,7 +2071,12 @@ vanim_xform(int j, int i, int *ox, int *oy, double *xs, double *ys,
     if (vanim_kind != 1)
         return;
     vtw_proj(vanim_tx - vanim_ax, vanim_ty - vanim_ay, &sx, &sy);
-    side = sx > 0 ? 1 : sx < 0 ? -1 : 0;
+    {
+        double qx, qy;
+
+        vscr_step(sx, sy, &qx, &qy); /* s249: which way it leans, on the screen */
+        side = qx > 0.5 ? 1 : qx < -0.5 ? -1 : 0;
+    }
     if (j == vanim_ax && i == vanim_ay) {
         double k = sin(3.14159265358979 * t);
 
@@ -2881,11 +2940,22 @@ vfx_square_screen(int j, int i, int cx, int cy, int vx, int vy, int *sx, int *sy
 static void
 vfx_mover_screen(int j, int i, int cx, int cy, int vx, int vy, int *sx, int *sy)
 {
+    int hz = 0;
+
     vfx_square_iso(j, i, cx, cy, vx, vy, sx, sy);
     if (j >= 0 && j < COLNO && i >= 0 && i < ROWNO) {
         *sx += vtw_ox[i][j];
         *sy += vtw_oy[i][j];
+        hz = vup(vtw_hz[i][j]); /* s249: its hop, a height */
     }
+    if (hz && vulture_persp_live() && !vulture_gpumap_on) { /* the ground it is over, seen; then up, at its scale */
+        float ps = vulture_persp_scale((float) *sx, (float) *sy);
+
+        vpp_seen(sx, sy);
+        *sy -= (int) floor(hz * ps + 0.5);
+        return;
+    }
+    *sy -= hz;
     vpp_seen(sx, sy); /* s233 */
 }
 
@@ -4032,8 +4102,8 @@ vfx_draw(int cx, int cy, int vx, int vy)
             continue;
         vfx_square_screen(e.x, e.y, cx, cy, vx, vy, &sx, &sy);
         if (e.kind == 1) {
-            if (isok(e.x, e.y)) /* s184: with the sprite, mid-step */
-                sx += vtw_ox[e.y][e.x], sy += vtw_oy[e.y][e.x];
+            if (isok(e.x, e.y)) /* s184: with the sprite, mid-step - s249: through the camera */
+                vfx_mover_screen(e.x, e.y, cx, cy, vx, vy, &sx, &sy);
             int ty = sy - vup(62) - (int) (34 * (1.0 - (1.0 - age) * (1.0 - age)))
                      - e.sub * (vulture_get_lineheight(V_FONT_LARGE) + 2); /* s146 */
             int w = vulture_text_length(V_FONT_LARGE, e.txt);
@@ -5604,11 +5674,11 @@ vimp_recoil_xform(int j, int i, int *ox, int *oy, double *deg)
         if (r.dodge) { /* across the swing */
             *ox += (int) (-r.dy * r.amp * e);
             *oy += (int) (r.dx * r.amp * 0.5 * e);
-            *deg += 8.0 * e * (r.dx >= 0.0f ? 1.0 : -1.0);
+            *deg += 8.0 * e * vscr_sign(r.dx, r.dy); /* s249: on the screen */
         } else {
             *ox += (int) (r.dx * r.amp * e);
             *oy += (int) (r.dy * r.amp * e);
-            *deg += 6.0 * e * (r.dx >= 0.0f ? 1.0 : -1.0);
+            *deg += 6.0 * e * vscr_sign(r.dx, r.dy); /* s249: on the screen */
         }
     }
 }
@@ -6100,9 +6170,18 @@ vimp_draw(Uint32 now, double t)
         if (age >= 1.0)
             continue;
         vimp_fx[n++] = f;
-        vsp_screen(f.x, f.y, &sx, &sy);
-        if (isok(f.x, f.y)) /* with the sprite, mid-step */
-            sx += vtw_ox[f.y][f.x], sy += vtw_oy[f.y][f.x];
+        if (isok(f.x, f.y)) /* with the sprite, mid-step - s249: through the camera */
+            vfx_mover_screen(f.x, f.y, vsp_cx, vsp_cy, vsp_vx, vsp_vy, &sx, &sy);
+        else
+            vsp_screen(f.x, f.y, &sx, &sy);
+        { /* s249: the blow's way as the camera shows it */
+            double qx, qy, ql;
+
+            vscr_step(dx, dy, &qx, &qy);
+            ql = sqrt(qx * qx + qy * qy);
+            if (ql > 0.001)
+                dx = (float) (qx / ql), dy = (float) (qy / ql);
+        }
         cx = sx - dx * 8.0, cy = sy - 30.0 * vspr_hk() - dy * 4.0; /* chest height, the attacker's side */
         if (dx == 0.0f && dy == 0.0f)
             dx = 1.0f;
@@ -7507,13 +7586,19 @@ vbr_draw(int j, int i, int x, int y, int tile_id)
     e = vbr_ease(*r, now);
     bx = x + tile->xmod + (int) floor(r->ox * (1.0 - e) + 0.5);
     by = y + tile->ymod + (int) floor(r->oy * (1.0 - e) + 0.5);
+    vulture_persp_billboard((float) (bx - tile->xmod), (float) (by - tile->ymod)); /* s249: stood where it rolls */
     sp = vbr_split(tile_id);
     rad = sp ? sp->rad : tile->graphic->h * 0.45;
     /* the turn of a ball its size over the ground covered: across the
        screen it reads as rolling; toward or away from you a little less */
-    mx = -r->ox;
-    if (fabs(mx) < 1.0)
-        mx = 0.35 * fabs(r->oy);
+    {
+        double qx, qy;
+
+        vscr_step(r->ox, r->oy, &qx, &qy); /* s249: across the screen as the camera shows it */
+        mx = -qx;
+        if (fabs(mx) < 1.0)
+            mx = 0.35 * fabs(qy);
+    }
     th = mx * e / (rad > 4.0 ? rad : 4.0);
     vrim_j = cansee(j, i) ? j : -1, vrim_i = i; /* s244 */
     if (sp) {
@@ -7524,6 +7609,7 @@ vbr_draw(int j, int i, int x, int y, int tile_id)
                  tile->graphic->h / 2.0, th);
     }
     vrim_j = vrim_i = -1;
+    vulture_persp_billboard((float) x, (float) y); /* s249: back on its square */
     return true;
 }
 
@@ -8775,6 +8861,7 @@ struct vxr_face_t {
 };
 struct vxr_mon_t {
     int tile, face, tx, ty, seq;
+    int ax, ay; /* s249: where it stands on the ground (its billboard's anchor) */
     double xs, ys, deg;
     Uint8 r, g, b;
 };
@@ -9274,11 +9361,11 @@ vxr_draw(void)
         }
         sr.x = 0, sr.y = 0, sr.w = bx1 - bx0, sr.h = by1 - by0;
         dr.x = bx0, dr.y = by0, dr.w = sr.w, dr.h = sr.h;
-        if (vulture_persp_live()) { /* s233: where it is seen, at its square's scale */
-            float ax, ay, ps = vulture_persp_scale((float) c.tx, (float) c.ty);
+        if (vulture_persp_live()) { /* s233: where it is seen, at its scale - s249: from where it stands */
+            float ax, ay, ps = vulture_persp_scale((float) c.ax, (float) c.ay);
 
-            vulture_persp_point((float) c.tx, (float) c.ty, 0.0f, &ax, &ay);
-            dr.x = (int) floorf(ax + (bx0 - c.tx) * ps), dr.y = (int) floorf(ay + (by0 - c.ty) * ps);
+            vulture_persp_point((float) c.ax, (float) c.ay, 0.0f, &ax, &ay);
+            dr.x = (int) floorf(ax + (bx0 - c.ax) * ps), dr.y = (int) floorf(ay + (by0 - c.ay) * ps);
             dr.w = (int) ceilf(sr.w * ps), dr.h = (int) ceilf(sr.h * ps);
             SDL_BlitScaled(scr, &sr, vulture_screen, &dr);
         } else
@@ -10135,6 +10222,115 @@ vitem_probe_tick(Uint32 now)
     vcam_set_turn(0.0);
     vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "items probe: done\n");
     vitem_probe_t = 0;
+}
+
+/* probe: s249 - VULTURE_SELFTEST_TWEEN: a step held part way (vtw_hold),
+   shot before it, at its start, half way, at its end and after - at the
+   usual view and turned / tilted.  Its start must match before, its end
+   after, and the hero stand on its shadow all the way. */
+static Uint32 vtwp_probe_t = 0;
+static int vtwp_probe_n = 0;
+
+static void
+vtwp_probe_shot(int v, const char *what)
+{
+    char p[700];
+
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    snprintf(p, sizeof p, "%s" "\\" "tw%d_%s.bmp", getenv("VULTURE_SELFTEST"), v, what);
+    vulture_save_frame_bmp(p);
+    vtw_oldway = true; /* the same moment, drawn as before */
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    snprintf(p, sizeof p, "%s" "\\" "tw%d_%s_old.bmp", getenv("VULTURE_SELFTEST"), v, what);
+    vulture_save_frame_bmp(p);
+    vtw_oldway = false;
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "tween probe: view %d %s (hero %d,%d, t %.2f, pending %d)\n", v,
+                      what, u.ux, u.uy, vtw_t, (int) vtw_pending);
+}
+
+static void
+vtwp_probe_tick(Uint32 now)
+{
+    static const float vt[4] = { 23.13f, 23.13f, 70.0f, 70.0f };
+    static const double vr[4] = { 0, 30, 0, 30 };
+    static int ax = 0, ay = 0, bx = 0, by = 0;
+    int n = vtwp_probe_n, v = (n - 1) / 6, k = (n - 1) % 6, d;
+
+    if (now - vtwp_probe_t < (n ? 450u : 2500u))
+        return;
+    vtwp_probe_t = SDL_GetTicks();
+    vtwp_probe_n++;
+    if (n == 0) { /* a free square next to you, to step to */
+        static const int dd[8][2] = { { 1, 0 }, { 0, 1 }, { 1, 1 }, { -1, 0 }, { 0, -1 }, { -1, -1 }, { 1, -1 }, { -1, 1 } };
+
+        ax = u.ux, ay = u.uy, bx = by = 0;
+        for (d = 0; d < 8 && !bx; d++) {
+            int x = u.ux + dd[d][0], y = u.uy + dd[d][1];
+
+            if (isok(x, y) && ACCESSIBLE(levl[x][y].typ) && !IS_DOOR(levl[x][y].typ) && !m_at(x, y))
+                bx = x, by = y;
+        }
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "tween probe: %d,%d -> %d,%d\n", ax, ay, bx, by);
+        if (!bx)
+            vtwp_probe_t = 0;
+        else
+            vtw_hold = true;
+        return;
+    }
+    if (v >= 4) {
+        vtw_hold = false;
+        vspr_freeze = false, vspr_lag = vcam_total, vspr_turn = 0.0;
+        vpp_probe_tilt = -1.0f;
+        vcam_set_turn(0.0);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "tween probe: done\n");
+        vtwp_probe_t = 0;
+        return;
+    }
+    switch (k) {
+    case 0: /* at A, settled */
+        vspr_freeze = true, vspr_turn = 0.0, vspr_lag = vcam_total;
+        vpp_probe_tilt = vt[v];
+        vcam_set_turn(vr[v]);
+        vtw_pending = false, vtw_t = 1.0;
+        levwin->set_view(ax, ay);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        vtwp_probe_shot(v, "0pre");
+        break;
+    case 1: /* stepped to B: the frame that shows it starts at A */
+        u_on_newpos(bx, by);
+        newsym(ax, ay), newsym(bx, by); /* the map shows it */
+        levwin->set_view(bx, by);       /* and the camera follows you, as it does by default */
+        flush_screen(1);
+        vtw_t = 0.0;
+        vtwp_probe_shot(v, "1t000");
+        break;
+    case 2:
+        vtw_t = 0.5;
+        vtwp_probe_shot(v, "2t050");
+        break;
+    case 3:
+        vtw_t = 1.0;
+        vtwp_probe_shot(v, "3t100");
+        break;
+    case 4: /* the slide over: committed */
+        vtw_pending = false;
+        vtw_commit(vtw_last_vx, vtw_last_vy);
+        vtwp_probe_shot(v, "4post");
+        break;
+    default: /* back to A, without a slide */
+        u_on_newpos(ax, ay);
+        newsym(bx, by), newsym(ax, ay);
+        levwin->set_view(ax, ay);
+        vtw_snap_rot = -1;
+        vtw_pending = false, vtw_t = 1.0;
+        flush_screen(1);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        break;
+    }
 }
 
 static Uint32 vhb_probe_t = 0; /* probe: s248, below */
@@ -12058,6 +12254,7 @@ vghost_draw(int j, int i, int x, int y)
                          (int) (254.0 * (1.0 - (now - g.t_lost) / 350.0)));
         }
         mr.tile = g.tile, mr.face = g.face, mr.tx = x, mr.ty = y, mr.seq = ++vxr_seq; /* behind a wall: outlined */
+        mr.ax = x, mr.ay = y;
         mr.xs = mr.ys = 1.0, mr.deg = 0.0;
         if (g.rel == 2)
             mr.r = 80, mr.g = 160, mr.b = 80;
@@ -12930,6 +13127,8 @@ vulture_idle_bob(bool at_map)
         vitem_probe_tick(now);
     if (vhb_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s248 */
         vhb_probe_tick(now);
+    if (vtwp_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s249 */
+        vtwp_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -13031,7 +13230,7 @@ vulture_tween_run(void)
 {
     int frames;
 
-    if (vtw_animating || vanim_kind || !levwin)
+    if (vtw_animating || vanim_kind || !levwin || vtw_hold) /* probe: s249 vtw_hold */
         return;
     if (vhitstop_ms > 0) { /* s129: hold the frame that shows a big hit */
         SDL_Delay(vhitstop_ms);
@@ -16487,6 +16686,8 @@ vselftest(void)
             vitem_probe_t = SDL_GetTicks(), vitem_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_HBAUTO")) /* probe: s248 the bar filling itself */
             vhb_probe_t = SDL_GetTicks(), vhb_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_TWEEN")) /* probe: s249 a step at other angles */
+            vtwp_probe_t = SDL_GetTicks(), vtwp_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -22033,7 +22234,7 @@ vcast_pass(mapdata *md, int cx, int cy, int vx, int vy, int map_tr_y, int diff, 
                     vulture_tile *t = vulture_get_tile(mon);
 
                     if (t && t->graphic) { /* posed as vtw_put_tile_x poses it */
-                        int tx = x + vtw_ox[i][j], ty = y + vtw_oy[i][j];
+                        int tx = x + vtw_ox[i][j], ty = y + vtw_oy[i][j] - vtw_hz[i][j]; /* s249: the hop apart now */
                         int art = vtw_art_facing(mon, t->graphic), face = vtw_face[i][j];
                         bool flip = face != 0 && ((art == 0 && face < 0) || (art != 0 && art != face));
                         SDL_Surface *img = t->graphic, *f;
@@ -22071,7 +22272,7 @@ vcast_pass(mapdata *md, int cx, int cy, int vx, int vy, int map_tr_y, int diff, 
  */
 static struct {
     bool ok;
-    int tile, x, y, face;
+    int tile, x, y, face, hz; /* s249: x, y on the ground under you; drawn hz px from there (+ down) */
     double sx, sy, deg;
 } vhp; /* s193: how the hero was drawn this frame */
 
@@ -22187,13 +22388,14 @@ vcond_draw(void)
         b = seg == 3 || seg == 4 ? 255 : seg == 2 ? up : seg == 5 ? dn : 0;
         tint = (r << 16) | (g << 8) | b, ta = 75;
     }
-    double ppx = vhp.x, ppy = vhp.y, pps = 1.0; /* s233: where you are seen, at your scale */
+    double ppx = vhp.x, ppy = vhp.y + vhp.hz, pps = 1.0; /* s233: where you are seen, at your scale */
 
     if (vulture_persp_live()) {
         float ax, ay;
 
         vulture_persp_point((float) vhp.x, (float) vhp.y, 0.0f, &ax, &ay);
-        ppx = ax, ppy = ay, pps = vulture_persp_scale((float) vhp.x, (float) vhp.y);
+        pps = vulture_persp_scale((float) vhp.x, (float) vhp.y);
+        ppx = ax, ppy = ay + vhp.hz * pps; /* s249: up from the ground under you, at your scale */
     }
     if (tint >= 0) {
         vtx_tint = tint;
@@ -22649,6 +22851,7 @@ levelwin::draw()
                     vxr_mon_t mr;
 
                     mr.tile = map_obj, mr.face = 0, mr.tx = x, mr.ty = y, mr.seq = ++vxr_seq;
+                    mr.ax = x, mr.ay = y; /* s249 */
                     mr.xs = mr.ys = 1.0, mr.deg = 0.0;
                     {
                         int pz = vitem_pose_live(map_obj), lift = 0; /* s247: as it was drawn */
@@ -22667,8 +22870,10 @@ levelwin::draw()
                     map_mon = MONSTER_TO_VTILE(u.umonnum);
                 if ((cur_tile = vulture_get_tile(map_mon)) != NULL) {
                     /* s75: slide between squares, face the way it went */
+                    int tz = vup(vbob_offset(j, i) - vtw_hz[i][j]); /* s249: how high it is drawn (px, + down) */
                     int tx = x + vtw_ox[i][j],
-                        ty = y + vtw_oy[i][j] + vbob_offset(j, i); /* s82 */
+                        ty = y + vtw_oy[i][j] + tz; /* s82 */
+                    int gy;                       /* s249: the ground under it - its billboard's anchor */
                     double xs = 1.0, ys = 1.0, deg = 0.0;
                     bool red = false;
 
@@ -22680,8 +22885,8 @@ levelwin::draw()
                         if (sw < 18)
                             sw = 18;
                         vulture_persp_floor(); /* s235: on the floor */
-                        vshadow(tx, ty - vbob_offset(j, i) + 3, up ? sw * 3 / 4 : sw,
-                                up ? 90 : 150);
+                        vshadow(tx, ty - tz + 3, up ? sw * 3 / 4 : sw,
+                                up ? 90 : 150); /* s249: on the ground, as it hops */
                         vulture_persp_billboard((float) x, (float) y);
                     }
 
@@ -22723,6 +22928,11 @@ levelwin::draw()
                         }
                     }
                     vanim_xform(j, i, &tx, &ty, &xs, &ys, &deg, &red);
+                    gy = ty - tz;
+                    if (vtw_oldway) /* probe: as before */
+                        vulture_persp_billboard((float) x, (float) y);
+                    else
+                        vulture_persp_billboard((float) tx, (float) gy); /* s249: stood where it is on the ground */
                     if (u_at(j, i)) /* s216: down the stairs, up them, dropping in */
                         ty += vstair_hero_dy();
                     { /* s206: it turns in depth, watches you, fidgets */
@@ -22735,7 +22945,7 @@ levelwin::draw()
                         if (u_at(j, i)) { /* s193: how you were drawn, for vcond_draw */
                             if (Invis && !See_invisible)
                                 ha = 150; /* invisible: faint (110 was too faint to read) */
-                            vhp.ok = true, vhp.tile = map_mon, vhp.x = tx, vhp.y = ty;
+                            vhp.ok = true, vhp.tile = map_mon, vhp.x = tx, vhp.y = gy, vhp.hz = ty - gy; /* s249 */
                             vhp.face = face, vhp.sx = xs, vhp.sy = ys, vhp.deg = deg;
                         }
                         if (ha >= 255) /* s213: mirrored in the water in front of it */
@@ -22749,6 +22959,7 @@ levelwin::draw()
                             vxr_mon_t mr;
 
                             mr.tile = map_mon, mr.face = face, mr.tx = tx, mr.ty = ty, mr.seq = ++vxr_seq;
+                            mr.ax = tx, mr.ay = gy; /* s249 */
                             mr.xs = xs, mr.ys = ys, mr.deg = deg;
                             if (om && !DEADMONSTER(om) && canspotmon(om)) {
                                 if (om->mtame)
@@ -22770,6 +22981,7 @@ levelwin::draw()
                             ty + cur_tile->ymod - 10
                                 + (cur_tile->graphic ? (int) (cur_tile->graphic->h * (1.0 - vspr_hk())) : 0),
                             vulture_get_tile(V_MISC_HILITE_PET)->graphic);
+                    vulture_persp_billboard((float) x, (float) y); /* s249: back on its square */
                 } else if (!vghost_list.empty()) {
                     vghost_draw(j, i, x, y); /* s221: last seen here */
                 }

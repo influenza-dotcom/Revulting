@@ -5382,6 +5382,39 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   potion, wand, dagger, food and book; slot 1 set by hand and used up kept
   its place, the used-up potion's slot went to the next scroll.
 
+### 249. The steps' slides through the camera
+
+- The user: "the tweens fuck up with different angles".
+- A creature mid-step was a billboard standing on its NEW square, pushed
+  back by the step's offset in the art's own picture (vtw_ox / vtw_oy times
+  the billboard's scale).  Turned or tilted that is not the way between the
+  squares: the camera following you glides the floor through the camera,
+  so at the start of each step the hero jumped about 20 px aside (turned
+  30) or 35 px (70 degrees) and slid back; a creature walking slid off its
+  shadow (laid on the floor through the camera) and from the words over it.
+- Now the billboard's anchor is where the creature is on the ground: its
+  square plus the step's, the lunge's and the flinch's ground offsets.  The
+  hop is apart (vtw_hz) and, with a float's bob and the stairs, is drawn up
+  from the anchor as a height, shorter seen from above (vup, 246); the
+  shadow stays on the ground under it.  The anchor is restored to the
+  square after the creature.
+- What follows a creature takes the same: vfx_mover_screen projects the
+  ground and lifts by the hop at its scale; the damage numbers and the hit
+  flashes go through it (they added the art's offset to a seen position);
+  the hero's conditions (vhp gets hz) and the x-ray outlines (vxr_mon_t
+  gets the anchor ax, ay - items' and last-seen ghosts' anchors are their
+  squares) are placed from the anchor; a rolling boulder stands where it
+  rolls.  Which way a creature faces after a step, leans in a lunge and
+  flinches, and which way a boulder turns, is the way it goes on the screen
+  (vscr_step: the iso step turned by the yaw, tilted).
+- Probe VULTURE_SELFTEST_TWEEN: a step held part way (vtw_hold) with the
+  camera following, shot before, at its start, half way, at its end and
+  after, each also drawn the old way (vtw_oldway) at the same moment, at
+  23 and 70 degrees, turned 0 and 30.  Now: start = before and end = after;
+  the old way's start is off by the amounts above.  COND, XRAY and IMPACT
+  (turned 30) still sit on their creatures.
+  Image: deliverables/screens/s249_steps_at_angles.png.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.
