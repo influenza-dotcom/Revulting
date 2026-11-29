@@ -5329,6 +5329,59 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   creatures, the fountain's plume on its shorter basin.
 - Image: deliverables/screens/s246_shorter_from_above.png.
 
+### 247. The things on the floor follow the camera too
+
+- The user, after 246: "Items should be impacted right? That's weird that
+  they're not lol".  A statue had stood taller than you at 70 degrees.
+- vitem_pose sorts a thing by how it lies: a statue, a figurine, a potion,
+  and the armour and tools whose art reaches 30 px or more above the
+  square (a shirt of mail, a shield, a sack, a candle, a lamp) stand; boxes,
+  boulders, balls, gems, gold, fruit are as deep as they are tall; a book is
+  flat but thick; the rest lie flat (weapons, wands, rings, amulets,
+  scrolls, food, corpses, gloves, a pick-axe; the marker, the unicorn horn,
+  the grappling hook and the horns are tall in the art but lying).
+- Drawn through vtw_put_tile_x like the creatures (the depth turn of 238,
+  the rim of 240 in its 2 px band): standing ones shorter by vspr_hk (246);
+  the deep ones as drawn (from above a box's top shows as much as its side
+  hides); the flat ones taller by sin(tilt) / (22/56) - as the floor opens
+  out, 1.8 at 45 degrees and 2.4 at 70 - about their square's middle (lift
+  = (h + ymod)(k - 1)), a book 0.4 of that.  The drop, a corpse waiting for
+  its body, the x-ray record (212) and Right Ctrl's highlight (vitem_highlight)
+  follow.  At the usual view k = 1 exactly: old and new frames of the same
+  moment differ in no pixel by more than 24 (84 by more than 8).
+- Tried first and dropped: the flat ones laid in the floor's own plane
+  (floor mode, turned a quarter on the floor for each quarter of the view).
+  Thin things looked right, but the art is drawn from one angle with its
+  sides baked in: at 70 a book stood on end, and at a quarter-turned view
+  everything squashed to slivers.  So they stay pictures facing you.
+- Probe VULTURE_SELFTEST_ITEMS: eight things round you, each view new and
+  old at the same moment (23 and 70), turned 30/44/46/90, 45 and 70, and
+  the highlight at 70.  Image: deliverables/screens/s247_items_and_bar.png.
+
+### 248. The ability bar fills itself
+
+- The user: "can you make it so that the hotbar fills with picked up items
+  automatically? I never set it myself."
+- vhb_autofill (each time the bar is drawn) looks for what came into your
+  pack since the last look (o_ids of what it could take; an unpaid thing
+  counts once bought).  It takes potions, scrolls, wands, food but corpses,
+  tools, rings, amulets, things to throw and daggers, and books you could
+  still learn from; never armour, the weapon you fight with, gems, gold.
+  One slot a kind (a slot refills from another of its kind, 126): the first
+  empty one, else one it filled itself whose things are all gone.  A slot
+  you set (picker or "Add to ability bar") is never taken.
+- A character with no bar kept gets one from what it carries, potions
+  first, then scrolls, wands, food, tools, rings, amulets, weapons.  The
+  file keeps a fifth number per slot (filled by itself) and "birth <time>":
+  a new game under the same name (another ubirthday) starts its own bar; a
+  file from before (no birth line) is adopted as it is.
+- Probe VULTURE_SELFTEST_HBAUTO: a new wizard got 3 potions, 2 scrolls, the
+  wand, the marker, the blindfold and 2 rings (not the staff, the cloak or
+  the two known books); with five slots emptied, given a potion, a long
+  sword, plate mail, a wand, a dagger, food, a ruby and a book it took the
+  potion, wand, dagger, food and book; slot 1 set by hand and used up kept
+  its place, the used-up potion's slot went to the next scroll.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

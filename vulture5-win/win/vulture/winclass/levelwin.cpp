@@ -248,6 +248,7 @@ levelwin::force_redraw(void)
 }
 
 #include <map>
+#include <set> /* s248 */
 #include "statuswin.h"
 
 /* s117: the hero portrait left of the status panel (statuswin.cpp s110):
@@ -1509,6 +1510,175 @@ vfurn_put(int x, int y, int j, int i, int furn)
     return true;
 }
 
+/*
+ * IMPLEMENTATION_LOG s247: the things on the floor follow the camera too.
+ * The user: "Items should be impacted right?"  What stands (a potion, a
+ * candle, a statue, a shirt of mail, a shield, a sack) is drawn like the
+ * creatures: turned in depth with the camera and shorter seen from above
+ * (s246).  What is as deep as it is tall (a box, a boulder, a ball, a gem, a
+ * heap of gold, a melon) turns but keeps its height: from above its top
+ * shows as much as its side hides.  What lies flat (a sword, a scroll, a
+ * wand, a ring, food, a corpse) opens out seen from above as the floor
+ * does, about its square's middle (a book, thicker, half as much).  Laid in
+ * the floor's own plane and turned with it, they bent: the art is drawn
+ * from one angle with its sides baked in - a book stood on end at 70
+ * degrees, and a quarter turn of the view squashed things to slivers - so
+ * they stay pictures facing you, like the creatures (s238 turns them in
+ * depth).  At the usual view all of them are drawn as before.
+ */
+static bool vitem_off = false; /* probe: s247 the old way, to compare */
+static float vpp_tilt(void);   /* s247 */
+
+/* how far above its square's middle a thing's solid art reaches (px, <0 up) */
+static int
+vitem_top(int tile_id)
+{
+    static std::map<int, std::pair<SDL_Surface *, int> > memo;
+    std::map<int, std::pair<SDL_Surface *, int> >::iterator it = memo.find(tile_id);
+    vulture_tile *tile = vulture_get_tile(tile_id);
+    SDL_Surface *s;
+    int x, y, top = 0;
+
+    if (!tile || !(s = tile->graphic))
+        return 0;
+    if (it != memo.end() && it->second.first == s)
+        return it->second.second;
+    if (s->format->BytesPerPixel == 4 && SDL_LockSurface(s) == 0) {
+        for (y = 0; y < s->h && !top; y++)
+            for (x = 0; x < s->w; x++) {
+                Uint8 r, g, b, a;
+
+                SDL_GetRGBA(((Uint32 *) ((Uint8 *) s->pixels + (size_t) y * s->pitch))[x], s->format, &r, &g, &b, &a);
+                if (a > 128) {
+                    top = tile->ymod + y;
+                    if (!top)
+                        top = -1;
+                    break;
+                }
+            }
+        SDL_UnlockSurface(s);
+    }
+    memo[tile_id] = std::make_pair(s, top);
+    return top;
+}
+
+/* 0 lies flat, 1 stands, 2 as deep as it is tall, 3 lies flat but thick (a book) */
+static int
+vitem_pose(int tile_id)
+{
+    int ot;
+
+    if (tile_id >= STATILEOFFSET && tile_id < FIGTILEOFFSET + FIGTILECOUNT)
+        return 1; /* a statue or a figurine of a creature */
+    if (!TILE_IS_OBJECT(tile_id) || (ot = tile_id - OBJTILEOFFSET) >= NUM_OBJECTS)
+        return 2;
+    switch (ot) {
+    case BOULDER: case LARGE_BOX: case CHEST: case ICE_BOX: case HEAVY_IRON_BALL: case CRYSTAL_BALL:
+    case TINNING_KIT: case MELON: case APPLE: case ORANGE: case PEAR: case EGG: case MEATBALL:
+    case ENORMOUS_MEATBALL:
+        return 2;
+    case STATUE: case FIGURINE: case SPRIG_OF_WOLFSBANE:
+        return 1;
+    case MAGIC_MARKER: case UNICORN_HORN: case GRAPPLING_HOOK: case TOOLED_HORN: case FROST_HORN: case FIRE_HORN:
+        return 0; /* long, and drawn lying */
+    default:
+        break;
+    }
+    switch (objects[ot].oc_class) {
+    case POTION_CLASS:
+        return 1;
+    case ARMOR_CLASS: case TOOL_CLASS: /* a shirt of mail, a shield, a sack stand; gloves, a pick-axe lie */
+        return vitem_top(tile_id) <= -30 ? 1 : 0;
+    case GEM_CLASS: case COIN_CLASS: case ROCK_CLASS: case BALL_CLASS:
+        return 2;
+    case SPBOOK_CLASS:
+        return 3; /* lies flat, but thick */
+    default: /* weapons, wands, rings, amulets, scrolls, food, chains */
+        return 0;
+    }
+}
+
+/* the pose to draw it in on the map layer, or -1: the camera off (as before) */
+static int
+vitem_pose_live(int tile_id)
+{
+    if (vitem_off || tile_id < 0 || !vulture_gpumap_on || !vulture_persp_live())
+        return -1;
+    return vitem_pose(tile_id);
+}
+
+/* how much taller it is drawn (k), and how far down it is moved so that it
+   opens out about its square's middle rather than its foot (lift, px):
+   lying flat, as much as the floor opens out (sin tilt / sin of the art's
+   angle, 22/56: 1.8 at 45 degrees, 2.4 at 70), a book 0.4 of that, standing
+   shorter (s246) */
+static double
+vitem_k(int tile_id, int pose, int *lift)
+{
+    vulture_tile *tile;
+    double k = 1.0;
+
+    *lift = 0;
+    if (pose == 1)
+        return vspr_hk();
+    if ((pose != 0 && pose != 3) || !vulture_persp_live())
+        return 1.0;
+    k = sin(vpp_tilt() * 3.14159265358979 / 180.0) * 56.0 / 22.0;
+    if (pose == 3)
+        k = 1.0 + 0.4 * (k - 1.0);
+    if (fabs(k - 1.0) < 0.01)
+        return 1.0; /* the usual view: exactly as drawn */
+    if ((tile = vulture_get_tile(tile_id)) != NULL && tile->graphic)
+        *lift = (int) floor((tile->graphic->h + tile->ymod) * (k - 1.0) + 0.5);
+    return k;
+}
+
+/* step 4 of the map: a thing on the floor (oy px up, scaled sx, sy while it drops) */
+static void
+vitem_put(int j, int i, int x, int y, int tile_id, int pose, double oy, double sx, double sy)
+{
+    int lift;
+    double k = vitem_k(tile_id, pose, &lift);
+
+    vrim_j = isok(j, i) && cansee(j, i) ? j : -1, vrim_i = i, vrim_deep = 2; /* s240: a thing's thinner band */
+    vtw_put_tile_x(x, y + lift + (int) oy, tile_id, 0, sx, sy * k, 0.0, false, 255);
+    vrim_j = vrim_i = -1, vrim_deep = 3;
+}
+
+/* Right Ctrl's highlight of a thing, drawn as the thing is; false: the camera is off */
+static bool
+vitem_highlight(int x, int y, int tile_id)
+{
+    vulture_tile *tile;
+    SDL_Surface *s, *hl;
+    int pose = vitem_pose_live(tile_id), px, py, lift;
+    double k;
+
+    if (pose < 0 || !(tile = vulture_get_tile(tile_id)) || !(s = tile->graphic) || s->format->BytesPerPixel != 4)
+        return false;
+    if (!(hl = SDL_CreateRGBSurfaceWithFormat(0, s->w, s->h, 32, SDL_PIXELFORMAT_ARGB8888)))
+        return false;
+    if (SDL_LockSurface(s) != 0) {
+        SDL_FreeSurface(hl);
+        return false;
+    }
+    for (py = 0; py < s->h; py++)
+        for (px = 0; px < s->w; px++) { /* as vulture_put_tilehighlight: blue, at most half there */
+            Uint8 r, g, b, a;
+
+            SDL_GetRGBA(((Uint32 *) ((Uint8 *) s->pixels + (size_t) py * s->pitch))[px], s->format, &r, &g, &b, &a);
+            ((Uint32 *) ((Uint8 *) hl->pixels + (size_t) py * hl->pitch))[px]
+                = (r | g | b) ? ((Uint32) (a < 0x80 ? a : 0x80) << 24) | 0x2080ffu : 0u;
+        }
+    SDL_UnlockSurface(s);
+    SDL_SetSurfaceBlendMode(hl, SDL_BLENDMODE_BLEND);
+    k = vitem_k(tile_id, pose, &lift);
+    vtx_blit(hl, x + tile->xmod, y + lift + tile->ymod, 1.0, k, 0.0, false, 255);
+    vulture_gpu_forget(hl);
+    SDL_FreeSurface(hl);
+    return true;
+}
+
 
 
 /*
@@ -1752,7 +1922,7 @@ vanim_draw_object(int j, int i, int x, int y, int tile_id)
 {
     vulture_tile *tile;
     double t = vanim_t, oy, sx = 1.0, sy = 1.0;
-    int ha;
+    int ha, pose;
 
     if (vbr_draw(j, i, x, y, tile_id)) /* s204: a boulder rolling in */
         return;
@@ -1760,14 +1930,23 @@ vanim_draw_object(int j, int i, int x, int y, int tile_id)
         return;
     if (vfl_hides(j, i, tile_id)) /* s207: in flight - drawn in the air by vfl_draw */
         return;
+    pose = vitem_pose_live(tile_id); /* s247: lying flat, standing or solid - or -1, the camera off */
     ha = vdth_object_alpha(j, i); /* s204: a corpse waits for its body to land */
     if (ha < 255) {
-        if (ha > 0 && (tile = vulture_get_tile(tile_id)) != NULL && tile->graphic)
-            vtx_blit(tile->graphic, x + tile->xmod, y + tile->ymod, 1.0, 1.0, 0.0, false, ha);
+        if (ha > 0 && (tile = vulture_get_tile(tile_id)) != NULL && tile->graphic) {
+            int lift = 0;
+            double k = pose >= 0 ? vitem_k(tile_id, pose, &lift) : 1.0; /* s247 */
+
+            vtx_blit(tile->graphic, x + tile->xmod, y + lift + tile->ymod, 1.0, k, 0.0, false, ha);
+        }
         return;
     }
     if (vanim_kind != 3 || !vanim_drop_on[i][j]
         || !(tile = vulture_get_tile(tile_id)) || !tile->graphic) {
+        if (pose >= 0) { /* s247 */
+            vitem_put(j, i, x, y, tile_id, pose, 0.0, 1.0, 1.0);
+            return;
+        }
         vulture_put_tile(x, y, tile_id);
         vrim_item(tile_id, x, y, 1.0, 1.0, j, i); /* s240: its edges toward the lights catch them */
         return;
@@ -1796,6 +1975,10 @@ vanim_draw_object(int j, int i, int x, int y, int tile_id)
         oy = 0.0;
         sy = 1.0 - 0.12 * k;
         sx = 1.0 + 0.10 * k;
+    }
+    if (pose >= 0) { /* s247 */
+        vitem_put(j, i, x, y, tile_id, pose, oy, sx, sy);
+        return;
     }
     vtx_blit(tile->graphic, x + tile->xmod, y + tile->ymod + (int) oy,
              sx, sy, 0.0, false, 255);
@@ -9874,6 +10057,90 @@ vfurn_probe_tick(Uint32 now)
     vfurn_probe_t = 0;
 }
 
+/* probe: s247 - VULTURE_SELFTEST_ITEMS: things round you (a sword, a potion,
+   a box, a scroll, a statue, a dagger, a book, a wand) at the usual view
+   (and drawn the old way, to compare), turned 30, either side of the quarter
+   step (44, 46), a quarter turn, and from 45 and 70 degrees */
+static Uint32 vitem_probe_t = 0;
+static int vitem_probe_n = 0;
+
+static void
+vitem_probe_tick(Uint32 now)
+{
+    static const short ot[8] = { LONG_SWORD, POT_HEALING, LARGE_BOX, SCR_LIGHT, STATUE, DAGGER, SPE_SLEEP, WAN_STRIKING };
+    static const signed char od[8][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 }, { -1, -1 }, { 1, -1 } };
+    static const float vt[10] = { 23.13f, 23.13f, 23.13f, 23.13f, 23.13f, 45.0f, 70.0f, 70.0f, 70.0f, 70.0f };
+    static const double vr[10] = { 0, 30, 44, 46, 90, 0, 0, 30, 44, 46 };
+    const char *dir = getenv("VULTURE_SELFTEST");
+    char p[700];
+    int n = vitem_probe_n, q, tl;
+
+    if (now - vitem_probe_t < (n ? 400u : 2500u))
+        return;
+    vitem_probe_t = SDL_GetTicks();
+    vitem_probe_n++;
+    if (n == 0) {
+        for (q = 0; q < 8; q++) { /* the nearest free room floor toward its side */
+            int x, y, bx = 0, by = 0, bd = 999;
+
+            for (y = u.uy - 2; y <= u.uy + 2; y++)
+                for (x = u.ux - 2; x <= u.ux + 2; x++) {
+                    int d = distmin(u.ux, u.uy, x, y) * 10 + abs(x - u.ux - od[q][0]) + abs(y - u.uy - od[q][1]);
+
+                    if (isok(x, y) && !u_at(x, y) && levl[x][y].typ == ROOM && !OBJ_AT(x, y) && d < bd)
+                        bd = d, bx = x, by = y;
+                }
+            if (!bx)
+                continue;
+            (void) mksobj_at(ot[q], bx, by, TRUE, FALSE);
+            newsym(bx, by);
+            vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "items probe: %d at %d,%d\n", ot[q], bx, by);
+        }
+        flush_screen(1); /* the map shows them (it lags the core until a flush) */
+        return;
+    }
+    if (n - 1 < 10) {
+        tl = (int) (vt[n - 1] + 0.5f);
+        vspr_freeze = true, vspr_turn = 0.0, vspr_lag = vcam_total;
+        vpp_probe_tilt = vt[n - 1];
+        vcam_set_turn(vr[n - 1]);
+        vhv_clear();
+        levwin->set_view(u.ux, u.uy);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(p, sizeof p, "%s" "\\" "items_t%02d_r%02d.bmp", dir, tl, (int) vr[n - 1]);
+        vulture_save_frame_bmp(p);
+        if (vr[n - 1] == 0.0 && tl != 45) { /* the old way, at the same moment */
+            vitem_off = true;
+            levwin->force_redraw();
+            ROOTWIN->draw_windows();
+            snprintf(p, sizeof p, "%s" "\\" "items_t%02d_old.bmp", dir, tl);
+            vulture_save_frame_bmp(p);
+            vitem_off = false;
+        }
+        if (tl == 70 && vr[n - 1] == 0.0) { /* Right Ctrl's highlight, drawn as the things are */
+            vulture_map_highlight_objects = 1;
+            levwin->force_redraw();
+            ROOTWIN->draw_windows();
+            snprintf(p, sizeof p, "%s" "\\" "items_t70_hl.bmp", dir);
+            vulture_save_frame_bmp(p);
+            vulture_map_highlight_objects = 0;
+        }
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "items probe: tilt %.1f turn %.0f (rot %d yaw %.1f)\n",
+                          (double) vt[n - 1], vr[n - 1], vulture_view_rot, (double) vulture_view_yaw);
+        return;
+    }
+    vspr_freeze = false, vspr_lag = vcam_total, vspr_turn = 0.0;
+    vpp_probe_tilt = -1.0f;
+    vcam_set_turn(0.0);
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "items probe: done\n");
+    vitem_probe_t = 0;
+}
+
+static Uint32 vhb_probe_t = 0; /* probe: s248, below */
+static int vhb_probe_n = 0;
+static void vhb_probe_tick(Uint32 now);
+
 /* probe: s211 - VULTURE_SELFTEST_TORCH: the room you start in, twice, a
    quarter second apart (the flames move) */
 static Uint32 vtorch_probe_t = 0;
@@ -12659,6 +12926,10 @@ vulture_idle_bob(bool at_map)
         vspr_probe_tick(now);
     if (vfurn_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s244 */
         vfurn_probe_tick(now);
+    if (vitem_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s247 */
+        vitem_probe_tick(now);
+    if (vhb_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s248 */
+        vhb_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -15233,10 +15504,15 @@ struct vhb_slot {
     unsigned oid;
     int otyp;
     int spell;
+    int autof; /* s248: put there by the bar itself (a slot you set is never taken) */
 };
 static vhb_slot vhb[10];
 static char vhb_owner[PL_NSIZ + 4] = "";
 static Uint32 vhb_flash[10];
+static unsigned long vhb_birth = 0; /* s248: the character the bar is kept for (its ubirthday; 0 not known) */
+static bool vhb_fresh = false;      /* s248: none kept for this character yet - it fills from what you carry */
+static std::set<unsigned> vhb_seen; /* s248: what it could take that you carried at the last look */
+static bool vhb_seen_ok = false;
 extern "C" {
 extern boolean vulture_click_consumed; /* cmd.c s72 */
 }
@@ -15264,7 +15540,8 @@ vhb_save(void)
     if (!fp)
         return;
     for (i = 0; i < 10; i++)
-        fprintf(fp, "%d %u %d %d\n", vhb[i].kind, vhb[i].oid, vhb[i].otyp, vhb[i].spell);
+        fprintf(fp, "%d %u %d %d %d\n", vhb[i].kind, vhb[i].oid, vhb[i].otyp, vhb[i].spell, vhb[i].autof);
+    fprintf(fp, "birth %lu\n", vhb_birth); /* s248 */
     fclose(fp);
 }
 
@@ -15278,13 +15555,33 @@ vhb_load(void)
         return;
     snprintf(vhb_owner, sizeof vhb_owner, "%s", svp.plname);
     memset(vhb, 0, sizeof vhb);
+    vhb_birth = 0, vhb_seen_ok = false, vhb_seen.clear();
+    vhb_fresh = true; /* s248: none kept for this character yet */
     if ((fp = fopen(vhb_path().c_str(), "r")) != NULL) {
-        for (i = 0; i < 10; i++)
-            if (fscanf(fp, "%d %u %d %d", &vhb[i].kind, &vhb[i].oid,
-                       &vhb[i].otyp, &vhb[i].spell) != 4) {
-                vhb[i].kind = 0;
-                break;
+        char line[160];
+        unsigned long b;
+
+        vhb_fresh = false;
+        i = 0;
+        while (fgets(line, sizeof line, fp)) {
+            int n;
+
+            if (sscanf(line, "birth %lu", &b) == 1) { /* s248 */
+                vhb_birth = b;
+                continue;
             }
+            if (i >= 10)
+                continue;
+            n = sscanf(line, "%d %u %d %d %d", &vhb[i].kind, &vhb[i].oid, &vhb[i].otyp, &vhb[i].spell, &vhb[i].autof);
+            if (n < 4) { /* as before: a bad line ends the list */
+                memset(&vhb[i], 0, sizeof vhb[i]);
+                i = 10;
+                continue;
+            }
+            if (n < 5)
+                vhb[i].autof = 0; /* kept before s248: all of it yours */
+            i++;
+        }
         fclose(fp);
     }
 }
@@ -15473,6 +15770,7 @@ vhb_pick(int slot)
     } else {
         return;
     }
+    vhb[slot].autof = 0; /* s248: yours now */
     if (vhb[slot].kind)
         vulture_sfx("ui_assign"); /* s131 */
     for (i = 0; i < 10; i++) /* one slot per thing */
@@ -15502,9 +15800,237 @@ vulture_hotbar_bind(struct obj *o)
     if (slot < 0)
         slot = 9;
     vhb[slot].kind = 1, vhb[slot].oid = o->o_id, vhb[slot].otyp = o->otyp, vhb[slot].spell = -1;
+    vhb[slot].autof = 0; /* s248: yours */
     vhb_flash[slot] = SDL_GetTicks();
     vhb_save();
     vulture_sfx("ui_assign");
+}
+
+/*
+ * IMPLEMENTATION_LOG s248: the ability bar fills itself.  The user never set
+ * it ("so it's just kind of a useless feature for me").  What you pick up
+ * that the bar can use - a potion, a scroll, a wand, food, a tool, a ring, an
+ * amulet, things to throw, a book with a spell you don't know yet - goes in
+ * the first empty slot, one slot a kind (a slot refills from another of its
+ * kind, s126).  Armour, the weapon you fight with, gems, gold and corpses stay
+ * off it.  A slot you set is never taken; when the bar is full, a slot it
+ * filled itself whose things are all gone is the one given up.  A character
+ * with no bar kept (a new game, or one that never set it) gets one from what
+ * it carries; a new game under the same name starts its own.
+ */
+static bool
+vhb_auto_wants(struct obj *o)
+{
+    int s;
+
+    if (o->unpaid)
+        return false; /* not yours yet - bought, it counts as picked up */
+    switch (o->oclass) {
+    case POTION_CLASS: case SCROLL_CLASS: case WAND_CLASS: case RING_CLASS: case AMULET_CLASS: case TOOL_CLASS:
+        return true;
+    case FOOD_CLASS:
+        return o->otyp != CORPSE;
+    case WEAPON_CLASS: /* to throw (and daggers) - not what you fight with */
+        return is_missile(o) || is_ammo(o) || objects[o->otyp].oc_skill == P_DAGGER;
+    case SPBOOK_CLASS: /* a book you know whose spell you know: nothing to learn */
+        if (!objects[o->otyp].oc_name_known)
+            return true;
+        if (o->otyp == SPE_BLANK_PAPER || o->otyp == SPE_NOVEL)
+            return false;
+        for (s = 0; s < MAXSPELL && svs.spl_book[s].sp_id != NO_SPELL; s++)
+            if (svs.spl_book[s].sp_id == o->otyp)
+                return false;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* the order a new character's things go on it */
+static int
+vhb_auto_rank(const struct obj *o)
+{
+    switch (o->oclass) {
+    case POTION_CLASS: return 0;
+    case SCROLL_CLASS: return 1;
+    case WAND_CLASS: return 2;
+    case FOOD_CLASS: return 3;
+    case TOOL_CLASS: return 4;
+    case RING_CLASS: return 5;
+    case AMULET_CLASS: return 6;
+    case WEAPON_CLASS: return 7;
+    default: return 8;
+    }
+}
+
+static bool
+vhb_auto_before(struct obj *a, struct obj *b)
+{
+    return vhb_auto_rank(a) < vhb_auto_rank(b);
+}
+
+/* o in the first empty slot (else one it filled itself, all gone); false: it has one, or no room */
+static bool
+vhb_auto_add(struct obj *o)
+{
+    int k, slot = -1;
+
+    for (k = 0; k < 10; k++)
+        if (vhb[k].kind == 1 && (vhb[k].oid == o->o_id || vhb[k].otyp == o->otyp))
+            return false; /* there already, or its kind is */
+    for (k = 0; k < 10 && slot < 0; k++)
+        if (!vhb[k].kind)
+            slot = k;
+    for (k = 0; k < 10 && slot < 0; k++)
+        if (vhb[k].kind == 1 && vhb[k].autof && !vhb_obj(k))
+            slot = k;
+    if (slot < 0)
+        return false;
+    vhb[slot].kind = 1, vhb[slot].oid = o->o_id, vhb[slot].otyp = o->otyp, vhb[slot].spell = -1;
+    vhb[slot].autof = 1;
+    vhb_flash[slot] = SDL_GetTicks();
+    return true;
+}
+
+/* each time the bar is drawn: what came into your pack since the last look */
+static void
+vhb_autofill(void)
+{
+    std::set<unsigned> now;
+    std::vector<struct obj *> got;
+    struct obj *o;
+    unsigned long birth = (unsigned long) ubirthday;
+    bool changed = false;
+    size_t k;
+
+    if (!svp.plname[0] || !u.ux || !birth)
+        return;
+    if (vhb_birth != birth) { /* not the character the bar was kept for */
+        if (vhb_birth) { /* a new game under the same name: a bar of its own */
+            memset(vhb, 0, sizeof vhb);
+            vhb_fresh = true;
+        }
+        vhb_birth = birth, vhb_seen_ok = false;
+        changed = true;
+    }
+    for (o = gi.invent; o; o = o->nobj)
+        if (vhb_auto_wants(o)) {
+            now.insert(o->o_id);
+            if (vhb_fresh || (vhb_seen_ok && !vhb_seen.count(o->o_id)))
+                got.push_back(o);
+        }
+    if (vhb_fresh)
+        std::stable_sort(got.begin(), got.end(), vhb_auto_before);
+    for (k = 0; k < got.size(); k++)
+        if (vhb_auto_add(got[k]))
+            changed = true;
+    if (vhb_fresh)
+        vhb_fresh = false, changed = true;
+    vhb_seen.swap(now);
+    vhb_seen_ok = true;
+    if (changed)
+        vhb_save();
+}
+
+/* probe: s248 - VULTURE_SELFTEST_HBAUTO: the bar a new character gets, then
+   things given (some it takes, some not), a stack used up, a slot set by
+   hand, and enough more to fill it */
+static void
+vhb_probe_log(const char *what)
+{
+    char b[1400];
+    int k, n;
+
+    n = snprintf(b, sizeof b, "hbauto %s:", what);
+    for (k = 0; k < 10 && n < (int) sizeof b - 80; k++) {
+        struct obj *o = vhb_obj(k);
+
+        n += snprintf(b + n, sizeof b - n, " [%d]%s%s%s", (k + 1) % 10,
+                      !vhb[k].kind ? "-" : OBJ_NAME(objects[vhb[k].otyp]),
+                      vhb[k].kind == 1 && !o ? "(gone)" : "", vhb[k].autof ? "*" : "");
+    }
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "%s\n", b);
+}
+
+static void
+vhb_probe_give(const short *ot, int n)
+{
+    int k;
+
+    for (k = 0; k < n; k++) {
+        struct obj *o = mksobj(ot[k], TRUE, FALSE);
+
+        if (o)
+            (void) addinv(o);
+    }
+    flush_screen(1);
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+}
+
+static void
+vhb_probe_tick(Uint32 now)
+{
+    static const short g1[8] = { POT_HEALING, LONG_SWORD, PLATE_MAIL, WAN_DIGGING, DAGGER, FOOD_RATION, RUBY, SPE_SLEEP };
+    static const short g2[10] = { SCR_LIGHT, SCR_IDENTIFY, SCR_ENCHANT_ARMOR, WAN_LIGHT, WAN_STRIKING,
+                                  POT_SPEED, POT_SEE_INVISIBLE, TIN_OPENER, MAGIC_WHISTLE, APPLE };
+    char p[700];
+    int n = vhb_probe_n;
+    struct obj *o, *nx;
+
+    if (now - vhb_probe_t < (n ? 700u : 3000u))
+        return;
+    vhb_probe_t = SDL_GetTicks();
+    vhb_probe_n++;
+    switch (n) {
+    case 0:
+        for (o = gi.invent; o; o = o->nobj)
+            vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "hbauto carried: %c %s (class %d) %s\n", o->invlet,
+                              OBJ_NAME(objects[o->otyp]), (int) o->oclass, vhb_auto_wants(o) ? "wanted" : "-");
+        vhb_probe_log("a new character");
+        snprintf(p, sizeof p, "%s" "\\" "hbauto_0.bmp", getenv("VULTURE_SELFTEST"));
+        vulture_save_frame_bmp(p);
+        {
+            int k;
+
+            for (k = 5; k < 10; k++) /* half the bar emptied (as if never filled) */
+                memset(&vhb[k], 0, sizeof vhb[k]);
+            vhb_save();
+        }
+        vhb_probe_log("slots 6-0 emptied");
+        vhb_probe_give(g1, 8);
+        break;
+    case 1:
+        vhb_probe_log("given a potion, a long sword, plate mail, a wand, a dagger, food, a ruby, a book");
+        snprintf(p, sizeof p, "%s" "\\" "hbauto_1.bmp", getenv("VULTURE_SELFTEST"));
+        vulture_save_frame_bmp(p);
+        if (vhb[0].kind == 1 && (o = vhb_obj(0)) != NULL) { /* slot 1 set by hand, then all used up */
+            vhb[0].autof = 0;
+            useupall(o);
+        }
+        for (o = gi.invent; o; o = nx) { /* and the healing potions gone */
+            nx = o->nobj;
+            if (o->otyp == POT_HEALING)
+                useupall(o);
+        }
+        flush_screen(1);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        break;
+    case 2:
+        vhb_probe_log("slot 1 (set by hand) and the healing used up");
+        vhb_probe_give(g2, 10);
+        break;
+    case 3:
+        vhb_probe_log("given ten more");
+        snprintf(p, sizeof p, "%s" "\\" "hbauto_2.bmp", getenv("VULTURE_SELFTEST"));
+        vulture_save_frame_bmp(p);
+        break;
+    default:
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "hbauto: done\n");
+        vhb_probe_t = 0;
+        break;
+    }
 }
 
 /* the tooltip text for a slot */
@@ -15546,6 +16072,7 @@ vhb_draw(int ax, int ay, int w, int h)
     if (vulture_windows_inited != TRUE || !svp.plname[0] || !u.ux)
         return;
     vhb_load();
+    vhb_autofill(); /* s248 */
     if (stwin && stwin->visible) {
         x0 = stwin->abs_x;
         y0 = stwin->abs_y - S - V_UI(8);
@@ -15681,12 +16208,12 @@ vselftest(void)
         std::vector<std::string> lines;
 
         vhb_load();
-        for (o = gi.invent; o && i < 6; o = o->nobj)
+        for (o = getenv("VULTURE_SELFTEST_HBAUTO") ? (struct obj *) 0 : gi.invent; o && i < 6; o = o->nobj) /* probe: s248 its own */
             if (o->oclass != COIN_CLASS) {
                 vhb[i].kind = 1, vhb[i].oid = o->o_id, vhb[i].otyp = o->otyp;
                 i++;
             }
-        if (svs.spl_book[0].sp_id != NO_SPELL)
+        if (svs.spl_book[0].sp_id != NO_SPELL && !getenv("VULTURE_SELFTEST_HBAUTO"))
             vhb[i].kind = 2, vhb[i].otyp = svs.spl_book[0].sp_id, vhb[i].spell = 0;
         for (x = 1; x < COLNO; x++)
             for (y = 0; y < ROWNO; y++) {
@@ -15956,6 +16483,10 @@ vselftest(void)
             vspr_probe_t = SDL_GetTicks(), vspr_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_FURN")) /* probe: s244 furniture turned and lit */
             vfurn_probe_t = SDL_GetTicks(), vfurn_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_ITEMS")) /* probe: s247 things following the camera */
+            vitem_probe_t = SDL_GetTicks(), vitem_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_HBAUTO")) /* probe: s248 the bar filling itself */
+            vhb_probe_t = SDL_GetTicks(), vhb_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -22119,6 +22650,12 @@ levelwin::draw()
 
                     mr.tile = map_obj, mr.face = 0, mr.tx = x, mr.ty = y, mr.seq = ++vxr_seq;
                     mr.xs = mr.ys = 1.0, mr.deg = 0.0;
+                    {
+                        int pz = vitem_pose_live(map_obj), lift = 0; /* s247: as it was drawn */
+
+                        if (pz >= 0)
+                            mr.ys = vitem_k(map_obj, pz, &lift), mr.ty = y + lift;
+                    }
                     mr.r = 165, mr.g = 225, mr.b = 255; /* items: pale blue */
                     vxr_mons.push_back(mr);
                 }
@@ -22276,8 +22813,9 @@ levelwin::draw()
                 y = map_centre_y + V_MAP_YMOD * (__j + __i);
                 vulture_persp_billboard((float) x, (float) y); /* s233 */
 
-                vulture_put_tilehighlight(x, y,
-                                          map_data->get_glyph(MAP_OBJ, j, i));
+                if (!vitem_highlight(x, y, map_data->get_glyph(MAP_OBJ, j, i))) /* s247: as it lies or stands */
+                    vulture_put_tilehighlight(x, y,
+                                              map_data->get_glyph(MAP_OBJ, j, i));
             }
         }
     }
