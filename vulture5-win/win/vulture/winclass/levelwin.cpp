@@ -5162,6 +5162,8 @@ vsp_glyph(int x, int y, int glyph)
         }
         if ((kind == 1 && (ty < 0 || ty >= NUM_ZAP)) || (kind == 2 && (ty < 0 || ty >= EXPL_MAX)))
             kind = 0;
+        if (kind == 2 && dir % 3 == 0 && getenv("VULTURE_SELFTEST_EXHIDE")) /* probe: s251 as if out of sight */
+            kind = 0;
     }
     now = SDL_GetTicks();
     if (kind) {
@@ -5190,13 +5192,457 @@ vsp_active(Uint32 now)
     return vsp_on_count > 0 || !vsp_parts.empty() || !vsp_waves.empty() || now - vsp_live_t < 1000;
 }
 
+/*
+ * IMPLEMENTATION_LOG s251: an explosion's fire drawn as one fireball.  Its
+ * art is nine pieces, one a square of the 3x3, each a hard-sided block of
+ * the fireball; the core shows a piece only on the squares you can see, so
+ * at the edge of what you see the blocks' sides showed as straight box
+ * edges, and through the camera the pieces - each a cut-out standing on its
+ * own square - no longer met: gaps tilted, steps turned.  Now the nine are
+ * laid together once (vex_comp: the fireball, 1x and HD) and an explosion
+ * draws it once, at the turn of the last of its shown squares in the
+ * painter's order (what stands in front still covers it), placed so its
+ * floor covers the 3x3 as the camera shows it and its top is shorter seen
+ * from above (as the creatures are), through a soft window: full over the
+ * shown squares' columns (each square's floor diamond and the space over
+ * it, through the camera), fading out from VEX_FADE_IN px inside their
+ * edge to VEX_FADE px past it.  At the usual view with all nine shown it is
+ * the old picture, its straight base softened.
+ */
+#define VEX_H 80.0f    /* how high over its square a square's fire may reach (px up) */
+#define VEX_FADE 16.0f    /* px past the shown squares' columns the fire fades out by */
+#define VEX_FADE_IN 10.0f /* ... from this far inside them (the art's own straight base softened too) */
+struct vex_t {
+    int cx, cy, ty;         /* its middle square, its type */
+    unsigned char shown[9]; /* the squares of its 3x3 the core shows it on (dir order) */
+    int lj, li, lkey;       /* the shown square drawn last in the painter's order */
+    Uint32 t_on;
+    bool drawn;
+};
+static std::vector<vex_t> vex_list;
+static int vex_mcx = 0, vex_mcy = 0, vex_vx = 0, vex_vy = 0; /* this frame's map centre and view */
+static SDL_Surface *vex_comp_s[EXPL_MAX];
+static SDL_Surface *vex_nrm_s[EXPL_MAX]; /* its normal map, the pieces' laid together */
+static int vex_comp_ox[EXPL_MAX], vex_comp_oy[EXPL_MAX];
+static bool vex_comp_tried[EXPL_MAX];
+static bool vex_oldway = false;     /* probe: the nine pieces, as before */
+static bool vfloor_dia_off = false; /* probe: s251 the floor laid the old way */
+
+/* src laid over dst at (ox, oy), both with straight alpha */
+static void
+vex_over(SDL_Surface *dst, SDL_Surface *src, int ox, int oy)
+{
+    SDL_Surface *s = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_ARGB8888, 0);
+    int x, y;
+
+    if (!s)
+        return;
+    SDL_LockSurface(s);
+    SDL_LockSurface(dst);
+    for (y = 0; y < s->h; y++) {
+        const Uint32 *sr = (const Uint32 *) ((const Uint8 *) s->pixels + (size_t) y * s->pitch);
+        Uint32 *dr;
+
+        if (oy + y < 0 || oy + y >= dst->h)
+            continue;
+        dr = (Uint32 *) ((Uint8 *) dst->pixels + (size_t) (oy + y) * dst->pitch);
+        for (x = 0; x < s->w; x++) {
+            Uint32 p = sr[x], q, sa = p >> 24, oa, k;
+
+            if (!sa || ox + x < 0 || ox + x >= dst->w)
+                continue;
+            q = dr[ox + x];
+            k = (q >> 24) * (255 - sa) / 255; /* what shows of dst */
+            oa = sa + k;
+            dr[ox + x] = oa << 24 | ((((p >> 16) & 255) * sa + ((q >> 16) & 255) * k) / oa) << 16
+                         | ((((p >> 8) & 255) * sa + ((q >> 8) & 255) * k) / oa) << 8
+                         | (((p & 255) * sa + (q & 255) * k) / oa);
+        }
+    }
+    SDL_UnlockSurface(dst);
+    SDL_UnlockSurface(s);
+    SDL_FreeSurface(s);
+}
+
+/* clear pixels take their neighbours' colour (alpha stays 0), two rings out,
+   so the fireball drawn scaled grows no dark fringe */
+static void
+vex_bleed(SDL_Surface *c)
+{
+    int w = c->w, h = c->h, x, y, pass;
+    std::vector<Uint32> px((size_t) w * h);
+    std::vector<unsigned char> has((size_t) w * h);
+    size_t k;
+
+    if (SDL_LockSurface(c) != 0)
+        return;
+    for (y = 0; y < h; y++)
+        memcpy(&px[(size_t) y * w], (Uint8 *) c->pixels + (size_t) y * c->pitch, (size_t) w * 4);
+    for (k = 0; k < px.size(); k++)
+        has[k] = (px[k] >> 24) != 0;
+    for (pass = 0; pass < 2; pass++) {
+        std::vector<unsigned char> now = has;
+
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                size_t p = (size_t) y * w + x;
+                unsigned R = 0, G = 0, B = 0, n = 0;
+                int dx, dy;
+
+                if (has[p])
+                    continue;
+                for (dy = -1; dy <= 1; dy++)
+                    for (dx = -1; dx <= 1; dx++) {
+                        int xx = x + dx, yy = y + dy;
+                        size_t r;
+
+                        if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h)
+                            continue;
+                        r = (size_t) yy * w + xx;
+                        if (has[r])
+                            R += (px[r] >> 16) & 255, G += (px[r] >> 8) & 255, B += px[r] & 255, n++;
+                    }
+                if (n)
+                    px[p] = (Uint32) (R / n) << 16 | (Uint32) (G / n) << 8 | (Uint32) (B / n), now[p] = 1;
+            }
+        has.swap(now);
+    }
+    for (y = 0; y < h; y++)
+        memcpy((Uint8 *) c->pixels + (size_t) y * c->pitch, &px[(size_t) y * w], (size_t) w * 4);
+    SDL_UnlockSurface(c);
+}
+
+/* the fireball of explosion type ty: its nine pieces laid together as the
+   art lays them, the middle square's floor centre at (*ox, *oy); its HD art
+   made with it.  NULL: no art */
+static SDL_Surface *
+vex_comp(int ty, int *ox, int *oy)
+{
+    vulture_tile *pc[9];
+    SDL_Surface *c, *hc = NULL, *hp[9];
+    int d, sum, x0 = 1 << 20, y0 = 1 << 20, x1 = -(1 << 20), y1 = -(1 << 20);
+    bool hd = vulture_gpumap_hd_ok();
+
+    if (ty < 0 || ty >= EXPL_MAX)
+        return NULL;
+    if (vex_comp_tried[ty]) {
+        *ox = vex_comp_ox[ty], *oy = vex_comp_oy[ty];
+        return vex_comp_s[ty];
+    }
+    vex_comp_tried[ty] = true;
+    for (d = 0; d < 9; d++) { /* piece d: dir d of the 3x3, (d % 3 - 1, d / 3 - 1) from the middle */
+        int px = V_MAP_XMOD * (d % 3 - d / 3), py = V_MAP_YMOD * (d % 3 + d / 3 - 2);
+
+        pc[d] = vulture_get_tile(EXPTILEOFFSET + ty * MAXEXPCHARS + d);
+        if (!pc[d] || !pc[d]->graphic)
+            return NULL;
+        x0 = min(x0, px + pc[d]->xmod), y0 = min(y0, py + pc[d]->ymod);
+        x1 = max(x1, px + pc[d]->xmod + pc[d]->graphic->w), y1 = max(y1, py + pc[d]->ymod + pc[d]->graphic->h);
+    }
+    if (!(c = SDL_CreateRGBSurfaceWithFormat(0, x1 - x0, y1 - y0, 32, SDL_PIXELFORMAT_ARGB8888)))
+        return NULL;
+    for (d = 0; d < 9; d++) {
+        hp[d] = hd ? vulture_gpu_hd_surface(pc[d]->graphic) : NULL;
+        if (!hp[d])
+            hd = false;
+    }
+    if (hd)
+        hc = SDL_CreateRGBSurfaceWithFormat(0, 2 * (x1 - x0), 2 * (y1 - y0), 32, SDL_PIXELFORMAT_ARGB8888);
+    for (sum = 0; sum <= 4; sum++) /* back to front */
+        for (d = 0; d < 9; d++) {
+            int px, py;
+
+            if (d % 3 + d / 3 != sum)
+                continue;
+            px = V_MAP_XMOD * (d % 3 - d / 3) + pc[d]->xmod - x0;
+            py = V_MAP_YMOD * (d % 3 + d / 3 - 2) + pc[d]->ymod - y0;
+            vex_over(c, pc[d]->graphic, px, py);
+            if (hc && hp[d])
+                vex_over(hc, hp[d], 2 * px, 2 * py);
+        }
+    for (d = 0; d < 9; d++)
+        if (hp[d])
+            SDL_FreeSurface(hp[d]);
+    SDL_SetSurfaceBlendMode(c, SDL_BLENDMODE_BLEND);
+    if (hc) {
+        vex_bleed(hc);
+        vulture_gpu_hd_set_made(c, hc); /* taken over */
+    }
+    vex_comp_s[ty] = c, vex_comp_ox[ty] = -x0, vex_comp_oy[ty] = -y0;
+    { /* its normal map, laid as the art is: the light shades it as it shaded the pieces */
+        SDL_Surface *nc = SDL_CreateRGBSurfaceWithFormat(0, c->w, c->h, 32, SDL_PIXELFORMAT_ARGB8888);
+        bool all = nc != NULL;
+
+        for (sum = 0; sum <= 4 && all; sum++)
+            for (d = 0; d < 9 && all; d++) {
+                SDL_Surface *nm;
+
+                if (d % 3 + d / 3 != sum)
+                    continue;
+                if (!(nm = vulture_get_tile_normal(EXPTILEOFFSET + ty * MAXEXPCHARS + d, false))) {
+                    all = false;
+                    break;
+                }
+                vex_over(nc, nm, V_MAP_XMOD * (d % 3 - d / 3) + pc[d]->xmod - x0,
+                         V_MAP_YMOD * (d % 3 + d / 3 - 2) + pc[d]->ymod - y0);
+            }
+        if (all) {
+            SDL_SetSurfaceBlendMode(nc, SDL_BLENDMODE_BLEND);
+            vex_nrm_s[ty] = nc;
+        } else if (nc)
+            SDL_FreeSurface(nc);
+    }
+    *ox = -x0, *oy = -y0;
+    if (getenv("VULTURE_SELFTEST")) { /* probe: the fireball as made */
+        char p[700];
+
+        snprintf(p, sizeof p, "%s" "\\" "vex_comp_%d.bmp", getenv("VULTURE_SELFTEST"), ty);
+        SDL_SaveBMP(c, p);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "vex: type %d made %dx%d, middle %d,%d, HD %d\n", ty, c->w,
+                          c->h, -x0, -y0, hc ? 1 : 0);
+    }
+    return c;
+}
+
+/* before the standing things are drawn: this frame's explosions, gathered
+   from the squares showing them */
+static void
+vex_frame(mapdata *md, int mcx, int mcy, int vx, int vy)
+{
+    int x, y;
+    size_t k;
+
+    vex_mcx = mcx, vex_mcy = mcy, vex_vx = vx, vex_vy = vy;
+    vex_list.clear();
+    if (!vsp_on_count)
+        return;
+    for (y = 0; y < ROWNO; y++)
+        for (x = 1; x < COLNO; x++) {
+            const vsp_cell_t &c = vsp_cells[y][x];
+            int g, a, b, key, cx, cy;
+
+            if (!c.on || c.kind != 2 || c.dir >= 9 || c.type >= EXPL_MAX)
+                continue;
+            g = md->get_glyph(MAP_SPECIAL, x, y);
+            if (g < EXPTILEOFFSET || g >= EXPTILEOFFSET + EXPTILECOUNT)
+                continue;
+            cx = x - (c.dir % 3 - 1), cy = y - (c.dir / 3 - 1);
+            for (k = 0; k < vex_list.size(); k++)
+                if (vex_list[k].cx == cx && vex_list[k].cy == cy && vex_list[k].ty == c.type)
+                    break;
+            if (k == vex_list.size()) {
+                vex_t ne;
+
+                memset(&ne, 0, sizeof ne);
+                ne.cx = cx, ne.cy = cy, ne.ty = c.type, ne.t_on = c.t_on, ne.lj = -1;
+                vex_list.push_back(ne);
+            }
+            vex_t &e = vex_list[k];
+
+            e.shown[c.dir] = 1;
+            if ((Sint32) (c.t_on - e.t_on) < 0)
+                e.t_on = c.t_on;
+            v_rot(x - vx, y - vy, 4 - vulture_view_rot, &a, &b); /* the loop meets it at row b, column a */
+            key = b * 1024 + a;
+            if (e.lj < 0 || key > e.lkey)
+                e.lkey = key, e.lj = x, e.li = y;
+        }
+}
+
+/* the explosion square (j, i) shows */
+static vex_t *
+vex_of(int j, int i)
+{
+    const vsp_cell_t &c = vsp_cells[i][j];
+    size_t k;
+
+    if (!c.on || c.kind != 2 || c.dir >= 9)
+        return NULL;
+    for (k = 0; k < vex_list.size(); k++)
+        if (vex_list[k].cx == j - (c.dir % 3 - 1) && vex_list[k].cy == i - (c.dir / 3 - 1)
+            && vex_list[k].ty == c.type)
+            return &vex_list[k];
+    return NULL;
+}
+
+/* the convex hull of p's n (<= 8) points into h (room for 2n), its corners counted */
+static int
+vex_hull(float (*p)[2], int n, float (*h)[2])
+{
+    int i, j, k = 0, lo;
+
+    for (i = 1; i < n; i++) { /* by x, then y */
+        float a = p[i][0], b = p[i][1];
+
+        for (j = i - 1; j >= 0 && (p[j][0] > a || (p[j][0] == a && p[j][1] > b)); j--)
+            p[j + 1][0] = p[j][0], p[j + 1][1] = p[j][1];
+        p[j + 1][0] = a, p[j + 1][1] = b;
+    }
+#define VEX_CROSS(o, a, b) (((a)[0] - (o)[0]) * ((b)[1] - (o)[1]) - ((a)[1] - (o)[1]) * ((b)[0] - (o)[0]))
+    for (i = 0; i < n; i++) {
+        while (k >= 2 && VEX_CROSS(h[k - 2], h[k - 1], p[i]) <= 0.0f)
+            k--;
+        h[k][0] = p[i][0], h[k][1] = p[i][1], k++;
+    }
+    for (i = n - 2, lo = k + 1; i >= 0; i--) {
+        while (k >= lo && VEX_CROSS(h[k - 2], h[k - 1], p[i]) <= 0.0f)
+            k--;
+        h[k][0] = p[i][0], h[k][1] = p[i][1], k++;
+    }
+#undef VEX_CROSS
+    return k > 1 ? k - 1 : k;
+}
+
+/* how far (x, y) lies outside the convex polygon h (m corners, (mx, my)
+   inside it); <= 0: inside */
+static float
+vex_out(const float (*h)[2], int m, float mx, float my, float x, float y)
+{
+    float d = -1e9f;
+    int k;
+
+    for (k = 0; k < m; k++) {
+        const float *a = h[k], *b = h[(k + 1) % m];
+        float nx = b[1] - a[1], ny = a[0] - b[0], l = sqrtf(nx * nx + ny * ny), o;
+
+        if (l < 1e-4f)
+            continue;
+        nx /= l, ny /= l;
+        if ((mx - a[0]) * nx + (my - a[1]) * ny > 0.0f) /* pointing out */
+            nx = -nx, ny = -ny;
+        o = (x - a[0]) * nx + (y - a[1]) * ny;
+        if (o > d)
+            d = o;
+    }
+    return d;
+}
+
+/* explosion e, drawn whole (see above) */
+static void
+vex_draw(const vex_t &e)
+{
+    static std::vector<float> xy;
+    static std::vector<Uint8> al;
+    float hull[9][16][2], hm[9][2];
+    float xc, yc, p0x, p0y, bs, kl, kr, kb, kf, hk, fade, fin;
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    const float b3 = 3.0f * V_MAP_YMOD;
+    int hn[9], nh = 0, d, ox, oy, gx, gy, nx, ny, i, j;
+    SDL_Surface *s = vex_comp(e.ty, &ox, &oy);
+    double age, sc;
+
+    if (!s)
+        return;
+    vtw_proj(e.cx - vex_vx, e.cy - vex_vy, &gx, &gy);
+    xc = (float) (vex_mcx + gx), yc = (float) (vex_mcy + gy);
+    vulture_persp_point(xc, yc, 0.0f, &p0x, &p0y);
+    bs = vulture_persp_scale(xc, yc);
+    hk = (float) vspr_hk();
+    fade = VEX_FADE * bs, fin = VEX_FADE_IN * bs;
+    for (d = 0; d < 4; d++) { /* the 3x3's floor as the camera shows it */
+        float u = xc + (d == 0 ? -3.0f : d == 1 ? 3.0f : 0.0f) * V_MAP_XMOD;
+        float v = yc + (d == 2 ? -3.0f : d == 3 ? 3.0f : 0.0f) * V_MAP_YMOD, sx, sy;
+
+        vulture_persp_point(u, v, 0.0f, &sx, &sy);
+        xmin = fminf(xmin, sx), xmax = fmaxf(xmax, sx), ymin = fminf(ymin, sy), ymax = fmaxf(ymax, sy);
+    }
+    kl = (p0x - xmin) / (3.0f * V_MAP_XMOD), kr = (xmax - p0x) / (3.0f * V_MAP_XMOD);
+    kb = (p0y - ymin) / b3, kf = (ymax - p0y) / b3;
+    for (d = 0; d < 9; d++) { /* each shown square's column: its floor diamond and VEX_H over it */
+        float p[8][2];
+        int sx, sy, k;
+
+        if (!e.shown[d])
+            continue;
+        vtw_proj(d % 3 - 1, d / 3 - 1, &sx, &sy);
+        for (k = 0; k < 8; k++) {
+            float u = xc + sx + (k % 4 == 0 ? -V_MAP_XMOD : k % 4 == 1 ? V_MAP_XMOD : 0);
+            float v = yc + sy + (k % 4 == 2 ? -V_MAP_YMOD : k % 4 == 3 ? V_MAP_YMOD : 0);
+
+            vulture_persp_point(u, v, k < 4 ? 0.0f : VEX_H, &p[k][0], &p[k][1]);
+        }
+        hn[nh] = vex_hull(p, 8, hull[nh]);
+        hm[nh][0] = hm[nh][1] = 0.0f;
+        for (k = 0; k < hn[nh]; k++)
+            hm[nh][0] += hull[nh][k][0] / hn[nh], hm[nh][1] += hull[nh][k][1] / hn[nh];
+        if (hn[nh] >= 3)
+            nh++;
+    }
+    if (!nh)
+        return;
+    age = (double) (SDL_GetTicks() - e.t_on) / 1000.0;
+    sc = age < 0.08 ? 0.72 + 0.36 * age / 0.08 : age < 0.2 ? 1.08 - 0.08 * (age - 0.08) / 0.12 : 1.0; /* it pops in */
+    nx = (s->w + 5) / 6, ny = (s->h + 5) / 6;
+    xy.resize((size_t) (nx + 1) * (ny + 1) * 2);
+    al.resize((size_t) (nx + 1) * (ny + 1));
+    for (j = 0; j <= ny; j++)
+        for (i = 0; i <= nx; i++) {
+            size_t k = (size_t) j * (nx + 1) + i;
+            float ax = (float) i * s->w / nx - ox, ay = (float) j * s->h / ny - oy, w = 0.0f, X, Y;
+            int q;
+
+            /* its floor over the 3x3's floor as seen, its top shorter seen from above */
+            X = p0x + (float) sc * ax * (ax < 0.0f ? kl : kr);
+            Y = p0y + (float) sc * (ay >= 0.0f ? ay * kf : ay >= -b3 ? ay * kb : -b3 * kb + (ay + b3) * bs * hk);
+            for (q = 0; q < nh && w < 1.0f; q++) {
+                float o = vex_out(hull[q], hn[q], hm[q][0], hm[q][1], X, Y);
+                float f = o <= -fin ? 1.0f : o >= fade ? 0.0f : 1.0f - (o + fin) / (fin + fade);
+
+                w = fmaxf(w, f * f * (3.0f - 2.0f * f));
+            }
+            xy[2 * k] = X, xy[2 * k + 1] = Y;
+            al[k] = (Uint8) (w * 255.0f + 0.5f);
+        }
+    vulture_gpumap_mesh(s, nx, ny, &xy[0], &al[0]);
+    if (vex_nrm_s[e.ty]) /* its own relief in the light, not the floor's under it */
+        vulture_gpumap_normal_mesh(vex_nrm_s[e.ty], nx, ny, &xy[0], &al[0]);
+}
+
+/* step 6 on an explosion's square: true when its fireball is drawn whole -
+   here (its last square in the painter's order) or at another of its squares */
+static bool
+vex_put(int j, int i)
+{
+    vex_t *e;
+    int ox, oy;
+
+    if (vex_oldway || !vulture_gpumap_on || !(e = vex_of(j, i)) || !vex_comp(e->ty, &ox, &oy))
+        return false;
+    if (j == e->lj && i == e->li && !e->drawn) {
+        e->drawn = true;
+        vex_draw(*e);
+    }
+    return true;
+}
+
+/* after the squares: an explosion whose last square was never drawn (off
+   the edge of what is drawn) */
+static void
+vex_strays(void)
+{
+    size_t k;
+    int ox, oy;
+
+    if (vex_oldway || !vulture_gpumap_on)
+        return;
+    for (k = 0; k < vex_list.size(); k++)
+        if (!vex_list[k].drawn && vex_comp(vex_list[k].ty, &ox, &oy)) {
+            vex_list[k].drawn = true;
+            vex_draw(vex_list[k]);
+        }
+}
+
 /* step 6 of the map: a ray's square is drawn as light by vsp_draw instead
-   of the old sprite; an explosion's sprite pops in */
+   of the old sprite; an explosion's sprite pops in (s251: its fireball,
+   drawn whole) */
 static void
 vsp_put_special(int x, int y, int j, int i, int tile)
 {
     if (tile == V_TILE_NONE)
         return;
+    if (tile >= EXPTILEOFFSET && tile < EXPTILEOFFSET + EXPTILECOUNT - 1
+        && (tile - EXPTILEOFFSET) % MAXEXPCHARS % 3 == 0 && getenv("VULTURE_SELFTEST_EXHIDE"))
+        return; /* probe: s251 as if out of sight */
     if (j >= 1 && j < COLNO && i >= 0 && i < ROWNO && vsp_cells[i][j].on) {
         const vsp_cell_t &c = vsp_cells[i][j];
 
@@ -5207,6 +5653,8 @@ vsp_put_special(int x, int y, int j, int i, int tile)
             double sc = age < 0.08 ? 0.72 + 0.36 * age / 0.08
                         : age < 0.2 ? 1.08 - 0.08 * (age - 0.08) / 0.12 : 1.0;
 
+            if (vex_put(j, i)) /* s251 */
+                return;
             vtw_put_tile_x(x, y, tile, 0, sc, sc, 0.0, false, 255);
             return;
         }
@@ -10241,6 +10689,52 @@ vitem_probe_tick(Uint32 now)
     vitem_probe_t = 0;
 }
 
+/* probe: s251 - VULTURE_SELFTEST_SEAMS: the floor round you at the usual
+   view, 45 and 70 degrees, turned 0 and 30 - each laid the old way too, at
+   the same moment (vfloor_dia_off) */
+static Uint32 vseam_probe_t = 0;
+static int vseam_probe_n = 0;
+
+static void
+vseam_probe_tick(Uint32 now)
+{
+    static const float vt[6] = { 23.13f, 45.0f, 70.0f, 23.13f, 45.0f, 70.0f };
+    static const double vr[6] = { 0, 0, 0, 30, 30, 30 };
+    const char *dir = getenv("VULTURE_SELFTEST");
+    char p[700];
+    int n = vseam_probe_n, tl;
+
+    if (now - vseam_probe_t < (n ? 400u : 2500u))
+        return;
+    vseam_probe_t = SDL_GetTicks();
+    vseam_probe_n++;
+    if (n < 6) {
+        tl = (int) (vt[n] + 0.5f);
+        vspr_freeze = true, vspr_turn = 0.0, vspr_lag = vcam_total;
+        vpp_probe_tilt = vt[n];
+        vcam_set_turn(vr[n]);
+        vhv_clear();
+        levwin->set_view(u.ux, u.uy);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(p, sizeof p, "%s" "\\" "seams_t%02d_r%02d.bmp", dir, tl, (int) vr[n]);
+        vulture_save_frame_bmp(p);
+        vfloor_dia_off = true;
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(p, sizeof p, "%s" "\\" "seams_t%02d_r%02d_old.bmp", dir, tl, (int) vr[n]);
+        vulture_save_frame_bmp(p);
+        vfloor_dia_off = false;
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "seams probe: tilt %.1f turn %.0f\n", (double) vt[n], vr[n]);
+        return;
+    }
+    vspr_freeze = false, vspr_lag = vcam_total, vspr_turn = 0.0;
+    vpp_probe_tilt = -1.0f;
+    vcam_set_turn(0.0);
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "seams probe: done\n");
+    vseam_probe_t = 0;
+}
+
 /* probe: s249 - VULTURE_SELFTEST_TWEEN: a step held part way (vtw_hold),
    shot before it, at its start, half way, at its end and after - at the
    usual view and turned / tilted.  Its start must match before, its end
@@ -12663,6 +13157,15 @@ vsp_probe_shot(const char *tag)
     snprintf(p, sizeof p, "%s\\spell%02d_%s_%02d.bmp", dir, vsp_probe_n - 1, tag, vsp_probe_shots++);
     if (vulture_frame_to_surface(o, &a))
         SDL_SaveBMP(o, p);
+    if (getenv("VULTURE_SELFTEST_EXOLD") && !vex_list.empty() && !strcmp(tag, "live")) { /* s251: the old pieces */
+        vex_oldway = true;
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(p, sizeof p, "%s\\spell%02d_old_%02d.bmp", dir, vsp_probe_n - 1, vsp_probe_shots - 1);
+        if (vulture_frame_to_surface(o, &a))
+            SDL_SaveBMP(o, p);
+        vex_oldway = false;
+    }
     SDL_FreeSurface(o);
 }
 
@@ -13146,6 +13649,8 @@ vulture_idle_bob(bool at_map)
         vhb_probe_tick(now);
     if (vtwp_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s249 */
         vtwp_probe_tick(now);
+    if (vseam_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s251 */
+        vseam_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -16705,6 +17210,8 @@ vselftest(void)
             vhb_probe_t = SDL_GetTicks(), vhb_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_TWEEN")) /* probe: s249 a step at other angles */
             vtwp_probe_t = SDL_GetTicks(), vtwp_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_SEAMS")) /* probe: s251 the floor's seams, tilted and turned */
+            vseam_probe_t = SDL_GetTicks(), vseam_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -22886,11 +23393,13 @@ levelwin::draw()
             /* 2. Floor */
             tile_id = map_back;
             shadelevel = 0;
+            bool fdia = false; /* s251 */
 
             if ((tile_id >= V_TILE_FLOOR_COBBLESTONE)
                 && (tile_id <= V_TILE_FLOOR_DARK)) {
                 tile_id = get_floor_tile(tile_id, i, j);
                 shadelevel = vl_fog ? 0 : map_darkness; /* s187 */
+                fdia = !vfloor_dia_off;
             } else if (tile_id == V_TILE_NONE
                        || tile_id == V_TILE_WALL_GENERIC)
                 tile_id = V_MISC_UNMAPPED_AREA;
@@ -22898,10 +23407,16 @@ levelwin::draw()
             /* s187: while lit the void is black (its tile is a dark grey
                texture, which the light layer drew as the level's outline);
                s234: through the camera that black is the cleared layer's */
-            if (!(vl_fog && tile_id == V_MISC_UNMAPPED_AREA && vulture_persp_live()))
+            if (!(vl_fog && tile_id == V_MISC_UNMAPPED_AREA && vulture_persp_live())) {
+                if (fdia) /* s251: through the camera, laid as its diamond (the art's middle is 0.5, 1 off the square's) */
+                    vulture_persp_diamond(true, (float) x + 0.5f, (float) y + 1.0f, (float) V_MAP_XMOD,
+                                          (float) V_MAP_YMOD);
                 vulture_put_tile_shaded(x, y, vl_fog && tile_id == V_MISC_UNMAPPED_AREA ? V_MISC_OFF_MAP
                                                                                       : tile_id,
                                         shadelevel);
+                if (fdia)
+                    vulture_persp_diamond(false, 0.0f, 0.0f, 0.0f, 0.0f);
+            }
 
             /* shortcut for unmapped case */
             if (tile_id == V_MISC_UNMAPPED_AREA)
@@ -22943,6 +23458,7 @@ levelwin::draw()
     vcut_prepare(map_data, view_x, view_y, map_tr_y, diff, sum); /* s223: the room you are in, whole */
     vtorch_lamps(map_data, maptile_wall, map_centre_x, map_centre_y, view_x, view_y, map_tr_y, diff, sum); /* s234 */
     vhp.ok = false; /* s193 */
+    vex_frame(map_data, map_centre_x, map_centre_y, view_x, view_y); /* s251: this frame's explosions */
     if (vl_fog && vfx_shadows) { /* s191: shadows cast by the lights, on the floor */
         SDL_Rect cr = { (Sint16) this->abs_x, (Sint16) this->abs_y, (Uint16) this->w,
                         (Uint16) this->h };
@@ -23111,6 +23627,7 @@ levelwin::draw()
         }
     }
     vtw_strays_draw(map_data, map_centre_x, map_centre_y, view_x, view_y); /* s250 */
+    vex_strays(); /* s251 */
 
     /* draw object highlights if requested */
     if (vulture_map_highlight_objects) {

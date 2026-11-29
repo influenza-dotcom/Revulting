@@ -139,6 +139,9 @@ extern float vulture_persp_scale(float u, float v);
 extern void vulture_persp_unfloor(float x, float y, float *u, float *v);
 extern int vulture_persp_save(float *p);
 extern void vulture_persp_restore(int mode, const float *p);
+extern void vulture_persp_diamond(bool on, float cx, float cy, float hx, float hy); /* s251 */
+extern bool vulture_gpumap_mesh(SDL_Surface *s, int nx, int ny, const float *xy, const Uint8 *a); /* s251 */
+extern void vulture_gpumap_normal_mesh(SDL_Surface *s, int nx, int ny, const float *xy, const Uint8 *a); /* s251 */
 extern void vulture_persp_wallshade(bool on, float hw);  /* s234 */
 extern void vulture_persp_lamps(const float *v, int n);   /* s234 */
 extern float vulture_persp_wall_light(float h);           /* s234 */

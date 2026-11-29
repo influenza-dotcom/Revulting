@@ -5440,6 +5440,66 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   down still matches.  COND, XRAY and LIFE draw as before.
   Image: deliverables/screens/s250_step_behind_stairs.png.
 
+### 251. The floor laid as diamonds; an explosion's fire as one fireball
+
+- The user: "fix the floor seams and explosion fire too" (both found in the
+  probes' shots, offered twice).
+- Floor seams.  A floor square was its art's rectangle with the diamond cut
+  out by the art's alpha - a pixel staircase that interlocks with the
+  neighbours' at the art's own angle.  Tilted, the floor is stretched (2.4x
+  at 70 degrees): the stairs showed as sawtooth edges where two floors meet
+  (the big grey emblem on the green floor), and the HD art the tilted floor
+  is drawn from (s235) has rings round its edge, left by the upscaler's
+  black background: the outermost pixel 20% dark, the next 5% bright, the
+  third faintly dark - a dotted dark line round every square from 45
+  degrees up.  Now (vulture_sdl.cpp, vulture_persp_diamond, set by the
+  floor pass round each floor square) a floor square is laid as its
+  diamond: four corners on the grid ((x + 0.5, y + 1) +- (56, 22): where the
+  art's staircase is centred), so neighbours share their edges and every
+  edge is straight, grown 0.6 px so no crack opens.  Its texture
+  (vgm_plane_texture, cached; normal maps too) is the art padded round with
+  its colour carried out (so the straight edge, wherever it cuts the
+  stepped one, shows the art) and, for the HD art, the four pixels at the
+  edge mixed toward the 1x art there (1, 1, .75, .4), its dithering averaged
+  out over 3x3: the 1x art meets the next square's without a seam.  Tried
+  and dropped: eroding the rings and smearing the colour out (faint light
+  dots, then streaks), the raw 1x pixels in the rings (dithering, magnified,
+  hatched the edges), mirroring the art across the edge (patterns that run
+  across squares - the emblem - bent at every edge), one brightness factor
+  per ring (over-bright specks) - chosen by emulating the diamonds over the
+  emblem's HD tiles offline.  At the usual
+  view the art is now exactly where it is (the old quad stretched each
+  square 3.7% to overlap): old vs new differ only below a pixel.
+- Explosion fire.  An explosion's art is nine pieces, one a square of the
+  3x3, each a hard-sided block of the fireball; the core shows a piece only
+  on the squares you can see, so at the edge of what you see the blocks'
+  sides showed as straight box edges (every angle), and through the camera
+  the pieces - each a cut-out on its own square - no longer met: gaps
+  tilted, steps turned.  Now (levelwin.cpp vex_*) the nine are laid
+  together once per type (vex_comp: the fireball, 1x and HD) and an
+  explosion draws it once, at the turn of the last of its shown squares in
+  the painter's order (vex_frame gathers them; what stands in front still
+  covers it; vex_strays draws one whose last square was off the edge),
+  through vulture_gpumap_mesh: its floor stretched over the 3x3's floor as
+  the camera shows it, its top shorter seen from above (vspr_hk), alpha
+  per vertex a soft window - full over the shown squares' columns (each
+  square's floor diamond and 80 px over it, through the camera, as a
+  convex hull) and fading out over 22 px past them.  One draw, so the
+  magical (see-through) one gets no double strips.  The pieces' normal
+  maps, laid together the same way, go into the normal layer through the
+  same mesh, in its turn (vulture_gpumap_normal_mesh): without them the
+  floor's relief under the fire shaded it (the floor's stones showed
+  through) and a dark room all but swallowed it.  Tried: marking it
+  self-lit (the tops' marker) - the marked core came out raw-bright with a
+  hard edge where the window fades, and the see-through magical one missed
+  the marker's test (rainbow).  The pop-in scales the whole ball.  Without
+  the GPU map the old pieces draw.
+- Probes: VULTURE_SELFTEST_SEAMS (23/45/70 degrees, turned 0/30, each also
+  laid the old way at the same moment); VULTURE_SELFTEST_SPELL with
+  VULTURE_SELFTEST_EXOLD (the old pieces at the same moment) and
+  VULTURE_SELFTEST_EXHIDE (a side of every explosion's 3x3 as if out of
+  sight).  Image: deliverables/screens/s251_floor_and_fire.png.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

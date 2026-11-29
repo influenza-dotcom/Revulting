@@ -426,6 +426,7 @@ struct vgm_ent {
 	void *px;
 };
 static std::unordered_map<SDL_Surface *, vgm_ent> vgm_cache;
+static std::unordered_map<SDL_Surface *, vgm_ent> vgm_plane_cache; /* s251: floor squares' art laid as diamonds (1x) */
 
 /*
  * IMPLEMENTATION_LOG s201: sharper art when zoomed in.  Zoom drew the map at
@@ -514,6 +515,24 @@ static bool vpp_hdfloor = false;                      /* tilted past the art: th
 #define VPP_S0 0.392857f
 #define VPP_IT 2.340823f /* 1 / tan: the camera's sine is 22/56 */
 #define VPP_IK 2.768022f /* 1 / (sin cos) */
+/*
+ * IMPLEMENTATION_LOG s251: the floor laid as diamonds.  Each floor square
+ * was its art's rectangle with the diamond cut out by the art's alpha - a
+ * pixel staircase.  At the art's own angle neighbours' staircases interlock,
+ * but tilted the floor is stretched (2.4x at 70 degrees): the stairs showed
+ * as sawtooth edges where two floors meet, and the HD art the tilted floor
+ * is drawn from has a dark outermost ring (the upscaler's black background
+ * bled into it) - a dotted dark line round every square.  Now a floor square
+ * is drawn as its diamond - four corners on the grid, so neighbours share
+ * their edges and every edge is a straight line - from a copy of its art
+ * padded round with its colour carried out, the HD art's edge mixed toward
+ * the 1x art there (vgm_plane_texture).
+ */
+static bool vpp_dia = false;                   /* the floor square being laid is its diamond: */
+static float vpp_dcx = 0.0f, vpp_dcy = 0.0f;   /* its middle on the iso picture */
+static float vpp_dhx = 56.0f, vpp_dhy = 22.0f; /* its half widths */
+static const float *vpp_tq = NULL;             /* vpp_emit: a texture point per corner (NULL: the rect) */
+#define VGM_PLANE_PAD 4                        /* 1x px of a floor square's art carried out round it */
 static SDL_Texture *vgm_dof_t[3] = { NULL, NULL, NULL }; /* s205: the map halved, quartered, eighthed */
 static int vgm_dof_w = 0, vgm_dof_h = 0;
 static int vgm_focus_y = -1; /* s205: where the camera focuses (you), 1x map space; < 0: the middle */
@@ -624,8 +643,17 @@ struct vgm_nrec {
 	int hamin;
 	int pm;       /* s233: the camera's mode it was drawn in, and its numbers */
 	float pp[6];
+	bool dia = false;                         /* s251: a floor square's, laid as its diamond: */
+	float dc[4] = { 0.0f, 0.0f, 0.0f, 0.0f }; /* its middle, half widths */
+	int mesh = -1;                            /* s251: a mesh's (vgm_meshes) */
 };
 static std::vector<vgm_nrec> vgm_nlist; /* this frame's normal-map draws */
+struct vgm_mesh_t {                     /* s251: a mesh laid in the normal layer */
+	int nx, ny;
+	std::vector<float> xy;
+	std::vector<Uint8> a;
+};
+static std::vector<vgm_mesh_t> vgm_meshes;
 static SDL_Rect vgm_clip;               /* the region the map pass redrew */
 
 static const char *const vgl_vs = R"VGL(#version 110
@@ -787,6 +815,8 @@ static void vgm_drop(bool destroy)
 	if (destroy) {
 		for (it = vgm_cache.begin(); it != vgm_cache.end(); ++it)
 			SDL_DestroyTexture(it->second.t);
+		for (it = vgm_plane_cache.begin(); it != vgm_plane_cache.end(); ++it) /* s251 */
+			SDL_DestroyTexture(it->second.t);
 		if (vgm_tex)
 			SDL_DestroyTexture(vgm_tex);
 		if (vgm_out)
@@ -797,6 +827,7 @@ static void vgm_drop(bool destroy)
 			SDL_DestroyTexture(vgm_rgb);
 	}
 	vgm_cache.clear();
+	vgm_plane_cache.clear(); /* s251 */
 	{ /* s201: the HD textures too (the surfaces' registry stays) */
 		std::unordered_map<std::string, SDL_Texture *>::iterator hi;
 
@@ -1066,7 +1097,7 @@ static void vpp_emit(SDL_Texture *t, const float *q, float u0, float v0, float u
 	int nx = 1, ny = 1, i, j;
 	float qq[8];
 
-	if (vpp_mode != 2) { /* a plane: each corner out (the art stretched over it), so the tiles overlap */
+	if (vpp_mode != 2 && !vpp_tq) { /* a plane: each corner out (the art stretched over it), so the tiles overlap */
 		float mx = (q[0] + q[2] + q[4] + q[6]) * 0.25f, my = (q[1] + q[3] + q[5] + q[7]) * 0.25f;
 		float e = vpp_mode == 1 || vpp_mode == 4 ? 2.0f : 1.0f; /* s235: a diamond's stepped edge needs 2 */
 		int k;
@@ -1126,7 +1157,13 @@ static void vpp_emit(SDL_Texture *t, const float *q, float u0, float v0, float u
 				lamp_iso.resize(vx.size());
 			lamp_iso[(size_t) j * (nx + 1) + i].x = e.tex_coord.x;
 			lamp_iso[(size_t) j * (nx + 1) + i].y = e.tex_coord.y;
-			e.tex_coord.x = u0 + (u1 - u0) * fu, e.tex_coord.y = v0 + (v1 - v0) * fv;
+			if (vpp_tq) { /* s251: the texture's point given at each corner (a diamond over its art) */
+				float tux = vpp_tq[0] + (vpp_tq[2] - vpp_tq[0]) * fu, tuy = vpp_tq[1] + (vpp_tq[3] - vpp_tq[1]) * fu;
+				float tbx = vpp_tq[6] + (vpp_tq[4] - vpp_tq[6]) * fu, tby = vpp_tq[7] + (vpp_tq[5] - vpp_tq[7]) * fu;
+
+				e.tex_coord.x = tux + (tbx - tux) * fv, e.tex_coord.y = tuy + (tby - tuy) * fv;
+			} else
+				e.tex_coord.x = u0 + (u1 - u0) * fu, e.tex_coord.y = v0 + (v1 - v0) * fv;
 		}
 	for (j = 0; j < ny; j++)
 		for (i = 0; i < nx; i++) {
@@ -1631,6 +1668,306 @@ void vulture_gpu_hd_set_made(SDL_Surface *s1x, SDL_Surface *hd)
 		SDL_DestroyTexture(ti->second);
 		vgm_hd_made_t.erase(ti);
 	}
+}
+
+/* s251: a floor square's art (ARGB c) for laying as a diamond: padded pad
+   px all round, every pixel outside its mask the mean colour of the nearest
+   ones inside, all opaque - so wherever the diamond's straight edge cuts the
+   art's stepped one it shows the art's own colour.  lo: c is the HD art of
+   lo (ARGB, its 1x art), whose upscaler left rings round its edge (dark,
+   bright, faint dark: a dotted line at every square's edge, seen tilted) -
+   the four pixels at its edge are mixed toward lo there, its dithering
+   averaged out (the 1x art meets the next square's without a seam).  NULL:
+   no mask */
+static SDL_Surface *vgm_plane_surface(SDL_Surface *c, int pad, SDL_Surface *lo)
+{
+	static const int ddx[8] = { -1, 1, 0, 0, -1, 1, -1, 1 }, ddy[8] = { 0, 0, -1, 1, -1, -1, 1, 1 };
+	static const float mix[4] = { 1.0f, 1.0f, 0.75f, 0.4f }; /* by ring, from the edge in */
+	int W = c->w, H = c->h, w = W + 2 * pad, h = H + 2 * pad, x, y, j, n, any = 0;
+	std::vector<Uint32> src((size_t) W * H), px((size_t) w * h, 0);
+	std::vector<unsigned char> st((size_t) w * h, 0); /* 1: has its colour, 2: gets it this ring */
+	std::vector<int> fr, nx;
+	SDL_Surface *o;
+	size_t q;
+
+	if (SDL_LockSurface(c) != 0)
+		return NULL;
+	for (y = 0; y < H; y++)
+		memcpy(&src[(size_t) y * W], (const Uint8 *) c->pixels + (size_t) y * c->pitch, (size_t) W * 4);
+	SDL_UnlockSurface(c);
+	if (lo && lo->w * 2 == W && lo->h * 2 == H && SDL_LockSurface(lo) == 0) { /* the HD rings */
+		int LW = lo->w, LH = lo->h, d;
+		std::vector<unsigned char> rd((size_t) W * H, 0); /* the ring: 1 at the edge .. 4, 255 further in */
+		std::vector<float> br((size_t) LW * LH * 3, 0.0f);
+		std::vector<unsigned char> bo((size_t) LW * LH, 0);
+		std::vector<int> ring, next;
+
+		for (y = 0; y < H; y++)
+			for (x = 0; x < W; x++) {
+				size_t p = (size_t) y * W + x;
+
+				if ((src[p] >> 24) <= 128)
+					continue;
+				rd[p] = 255;
+				if (!x || !y || x == W - 1 || y == H - 1 || (src[p - 1] >> 24) <= 128 || (src[p + 1] >> 24) <= 128
+				    || (src[p - W] >> 24) <= 128 || (src[p + W] >> 24) <= 128)
+					rd[p] = 1, ring.push_back((int) p);
+			}
+		for (d = 2; d <= 4 && !ring.empty(); d++) {
+			next.clear();
+			for (q = 0; q < ring.size(); q++) {
+				int rx = ring[q] % W, ry = ring[q] / W;
+
+				for (j = 0; j < 4; j++) {
+					int xx = rx + ddx[j], yy = ry + ddy[j];
+
+					if (xx >= 0 && yy >= 0 && xx < W && yy < H && rd[(size_t) yy * W + xx] == 255)
+						rd[(size_t) yy * W + xx] = (unsigned char) d, next.push_back(yy * W + xx);
+				}
+			}
+			ring.swap(next);
+		}
+		for (y = 0; y < LH; y++) /* the 1x art, its dithering averaged out (3x3, the opaque only) */
+			for (x = 0; x < LW; x++) {
+				float r = 0.0f, g = 0.0f, bl = 0.0f, wsum = 0.0f;
+				int dx, dy;
+
+				if ((((const Uint32 *) ((const Uint8 *) lo->pixels + (size_t) y * lo->pitch))[x] >> 24) <= 128)
+					continue;
+				for (dy = -1; dy <= 1; dy++)
+					for (dx = -1; dx <= 1; dx++) {
+						int xx = x + dx, yy = y + dy;
+						Uint32 lp;
+						float wt;
+
+						if (xx < 0 || yy < 0 || xx >= LW || yy >= LH)
+							continue;
+						lp = ((const Uint32 *) ((const Uint8 *) lo->pixels + (size_t) yy * lo->pitch))[xx];
+						if ((lp >> 24) <= 128)
+							continue;
+						wt = !dx && !dy ? 4.0f : !dx || !dy ? 2.0f : 1.0f;
+						r += ((lp >> 16) & 255) * wt, g += ((lp >> 8) & 255) * wt, bl += (lp & 255) * wt, wsum += wt;
+					}
+				br[((size_t) y * LW + x) * 3] = r / wsum, br[((size_t) y * LW + x) * 3 + 1] = g / wsum;
+				br[((size_t) y * LW + x) * 3 + 2] = bl / wsum, bo[(size_t) y * LW + x] = 1;
+			}
+		SDL_UnlockSurface(lo);
+		for (y = 0; y < H; y++)
+			for (x = 0; x < W; x++) {
+				size_t p = (size_t) y * W + x;
+				float fx = (x + 0.5f) * 0.5f - 0.5f, fy = (y + 0.5f) * 0.5f - 0.5f, tx, ty, s[3] = { 0.0f, 0.0f, 0.0f };
+				float wsum = 0.0f, m;
+				int x0, y0, k2, ch;
+
+				if (rd[p] < 1 || rd[p] > 4)
+					continue;
+				x0 = (int) floorf(fx), y0 = (int) floorf(fy), tx = fx - x0, ty = fy - y0;
+				for (k2 = 0; k2 < 4; k2++) { /* bilinear over its opaque cells */
+					int xx = x0 + (k2 & 1), yy = y0 + (k2 >> 1);
+					float wt = ((k2 & 1) ? tx : 1.0f - tx) * ((k2 >> 1) ? ty : 1.0f - ty);
+
+					if (wt <= 0.0f || xx < 0 || yy < 0 || xx >= LW || yy >= LH || !bo[(size_t) yy * LW + xx])
+						continue;
+					for (ch = 0; ch < 3; ch++)
+						s[ch] += br[((size_t) yy * LW + xx) * 3 + ch] * wt;
+					wsum += wt;
+				}
+				if (wsum <= 0.0f)
+					continue;
+				m = mix[rd[p] - 1];
+				{
+					Uint32 v = src[p];
+					float R = ((v >> 16) & 255) * (1.0f - m) + s[0] / wsum * m;
+					float G = ((v >> 8) & 255) * (1.0f - m) + s[1] / wsum * m;
+					float Bc = (v & 255) * (1.0f - m) + s[2] / wsum * m;
+
+					src[p] = (v & 0xFF000000u) | (Uint32) (R + 0.5f) << 16 | (Uint32) (G + 0.5f) << 8
+					         | (Uint32) (Bc + 0.5f);
+				}
+			}
+	}
+	for (y = 0; y < H; y++)
+		for (x = 0; x < W; x++) {
+			size_t p = (size_t) (y + pad) * w + (x + pad);
+
+			px[p] = src[(size_t) y * W + x];
+			if ((px[p] >> 24) > 128)
+				st[p] = 1, any = 1;
+		}
+	if (!any)
+		return NULL;
+	for (y = 0; y < h; y++) /* outside: the nearest colour inside, ring by ring */
+		for (x = 0; x < w; x++) {
+			size_t p = (size_t) y * w + x;
+
+			if (!st[p])
+				continue;
+			for (j = 0; j < 8; j++) {
+				int xx = x + ddx[j], yy = y + ddy[j];
+
+				if (xx >= 0 && yy >= 0 && xx < w && yy < h && !st[(size_t) yy * w + xx]) {
+					fr.push_back((int) p);
+					break;
+				}
+			}
+		}
+	while (!fr.empty()) {
+		nx.clear();
+		for (q = 0; q < fr.size(); q++) {
+			int fx = fr[q] % w, fy = fr[q] / w;
+
+			for (j = 0; j < 8; j++) {
+				int xx = fx + ddx[j], yy = fy + ddy[j];
+				size_t r;
+
+				if (xx < 0 || yy < 0 || xx >= w || yy >= h)
+					continue;
+				r = (size_t) yy * w + xx;
+				if (!st[r]) {
+					st[r] = 2;
+					nx.push_back((int) r);
+				}
+			}
+		}
+		for (q = 0; q < nx.size(); q++) {
+			int fx = nx[q] % w, fy = nx[q] / w;
+			unsigned R = 0, G = 0, B = 0;
+
+			n = 0;
+			for (j = 0; j < 8; j++) {
+				int xx = fx + ddx[j], yy = fy + ddy[j];
+				size_t r;
+
+				if (xx < 0 || yy < 0 || xx >= w || yy >= h)
+					continue;
+				r = (size_t) yy * w + xx;
+				if (st[r] == 1) {
+					R += (px[r] >> 16) & 255, G += (px[r] >> 8) & 255, B += px[r] & 255;
+					n++;
+				}
+			}
+			if (n)
+				px[nx[q]] = (Uint32) (R / n) << 16 | (Uint32) (G / n) << 8 | (Uint32) (B / n);
+		}
+		for (q = 0; q < nx.size(); q++)
+			st[nx[q]] = 1;
+		fr.swap(nx);
+	}
+	if (!(o = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888)))
+		return NULL;
+	SDL_LockSurface(o);
+	for (y = 0; y < h; y++) {
+		Uint32 *row = (Uint32 *) ((Uint8 *) o->pixels + (size_t) y * o->pitch);
+
+		for (x = 0; x < w; x++)
+			row[x] = px[(size_t) y * w + x] | 0xFF000000u;
+	}
+	SDL_UnlockSurface(o);
+	return o;
+}
+
+/* s251: a floor square's HD art as vgm_plane_surface lays it, or NULL */
+static SDL_Texture *vgm_plane_hd(SDL_Surface *s)
+{
+	std::unordered_map<SDL_Surface *, vgm_hdkey>::iterator si = vgm_hd_src.find(s);
+	std::unordered_map<std::string, SDL_Texture *>::iterator ci;
+	std::string name;
+	SDL_Surface *c, *o, *lo;
+	SDL_Texture *t = NULL;
+
+	if (si == vgm_hd_src.end() || vgm_hd_state != 1 || si->second.cut)
+		return NULL;
+	name = vgm_hd_name(si->second) + "|plane";
+	if ((ci = vgm_hd_cache.find(name)) != vgm_hd_cache.end())
+		return ci->second;
+	if (vgm_hd_none.count(name))
+		return NULL;
+	c = vulture_gpu_hd_surface(s);
+	lo = c ? SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ARGB8888, 0) : NULL;
+	o = c ? vgm_plane_surface(c, 2 * VGM_PLANE_PAD, lo) : NULL; /* the upscaler's rings: toward the 1x art */
+	if (c)
+		SDL_FreeSurface(c);
+	if (lo)
+		SDL_FreeSurface(lo);
+	if (o && (t = SDL_CreateTexture(vulture_gpu, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, o->w,
+	                                o->h)) != NULL)
+		SDL_UpdateTexture(t, NULL, o->pixels, o->pitch);
+	if (o)
+		SDL_FreeSurface(o);
+	if (t)
+		vgm_hd_cache[name] = t;
+	else
+		vgm_hd_none[name] = true;
+	return t;
+}
+
+/* s251: a floor square's art for laying as its diamond - from its HD art
+   (hd, where it has some) or the 1x */
+static SDL_Texture *vgm_plane_texture(SDL_Surface *s, bool hd)
+{
+	std::unordered_map<SDL_Surface *, vgm_ent>::iterator it;
+	SDL_Surface *c, *o;
+	SDL_Texture *t = NULL;
+
+	if (!s)
+		return NULL;
+	if (hd && (t = vgm_plane_hd(s)) != NULL)
+		return t;
+	it = vgm_plane_cache.find(s);
+	if (it != vgm_plane_cache.end()) {
+		if (it->second.w == s->w && it->second.h == s->h && it->second.px == s->pixels)
+			return it->second.t;
+		SDL_DestroyTexture(it->second.t); /* the address now belongs to another surface */
+		vgm_plane_cache.erase(it);
+	}
+	c = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_ARGB8888, 0);
+	o = c ? vgm_plane_surface(c, VGM_PLANE_PAD, NULL) : NULL;
+	if (c)
+		SDL_FreeSurface(c);
+	if (o && (t = SDL_CreateTexture(vulture_gpu, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STATIC, o->w,
+	                                o->h)) != NULL)
+		SDL_UpdateTexture(t, NULL, o->pixels, o->pitch);
+	if (o)
+		SDL_FreeSurface(o);
+	if (t) {
+		vgm_ent e;
+
+		e.t = t, e.w = s->w, e.h = s->h, e.px = s->pixels;
+		vgm_plane_cache[s] = e;
+	}
+	return t;
+}
+
+/* s251: t (a w x h floor square's art from vgm_plane_texture) laid on the
+   floor as the diamond (cx, cy) +- (hx, hy), the art where a blit at (x, y)
+   would put it; grown 0.6 px past its edges, so no crack opens between
+   neighbours */
+static void vpp_emit_diamond(SDL_Texture *t, int w, int h, float x, float y, float cx, float cy, float hx,
+                             float hy, Uint8 r, Uint8 g, Uint8 b, Uint8 a, bool view)
+{
+	float gk = 1.0f + 0.6f * hypotf(hx, hy) / (hx * hy);
+	float q[8], tq[8], tw = (float) w + 2.0f * VGM_PLANE_PAD, th = (float) h + 2.0f * VGM_PLANE_PAD;
+	int k;
+
+	hx *= gk, hy *= gk;
+	q[0] = cx, q[1] = cy - hy, q[2] = cx + hx, q[3] = cy, q[4] = cx, q[5] = cy + hy, q[6] = cx - hx, q[7] = cy;
+	for (k = 0; k < 4; k++) {
+		tq[2 * k] = (q[2 * k] - x + VGM_PLANE_PAD) / tw;
+		tq[2 * k + 1] = (q[2 * k + 1] - y + VGM_PLANE_PAD) / th;
+	}
+	vpp_tq = tq;
+	vpp_emit(t, q, 0.0f, 0.0f, 1.0f, 1.0f, r, g, b, a, NULL, view);
+	vpp_tq = NULL;
+}
+
+/* s251: levelwin's floor pass - the next floor-mode blits (and their normal
+   maps) are a floor square, laid as the diamond (cx, cy) +- (hx, hy) on the
+   iso picture; off: as drawn */
+void vulture_persp_diamond(bool on, float cx, float cy, float hx, float hy)
+{
+	vpp_dia = on;
+	vpp_dcx = cx, vpp_dcy = cy;
+	vpp_dhx = hx > 1.0f ? hx : 1.0f, vpp_dhy = hy > 1.0f ? hy : 1.0f;
 }
 
 bool vulture_gpumap_hd_ok(void)
@@ -2360,6 +2697,7 @@ bool vulture_gpumap_begin(const SDL_Rect *clip)
 	}
 	vulture_gpumap_on = true;
 	vgm_nlist.clear();
+	vgm_meshes.clear(); /* s251 */
 	vgm_lit_valid = false;
 	return true;
 }
@@ -2412,6 +2750,19 @@ void vulture_gpumap_blit(SDL_Surface *s, const SDL_Rect *srcrect, int x, int y)
 	SDL_GetSurfaceColorMod(s, &r, &g, &b);
 	SDL_GetSurfaceAlphaMod(s, &a);
 	if (vpp_active()) { /* s233: through the camera */
+		if (vpp_dia && vpp_mode == 1 && !srcrect) { /* s251: a floor square, laid as its diamond */
+			SDL_Texture *pt = vgm_plane_texture(s, vgm_view || vpp_hdfloor);
+
+			if (pt) {
+				SDL_SetTextureBlendMode(pt, bm);
+				SDL_SetTextureColorMod(pt, 255, 255, 255);
+				SDL_SetTextureAlphaMod(pt, 255);
+				SDL_SetTextureScaleMode(pt, SDL_ScaleModeLinear);
+				vpp_emit_diamond(pt, s->w, s->h, (float) x, (float) y, vpp_dcx, vpp_dcy, vpp_dhx, vpp_dhy, r, g, b,
+				                 a, vgm_view);
+				return;
+			}
+		}
 		SDL_Texture *ht = vgm_view || (vpp_hdfloor && (vpp_mode == 1 || vpp_mode == 4)) ? vgm_hd_texture(s)
 		                                                                              : NULL; /* s235 */
 
@@ -2623,6 +2974,89 @@ bool vulture_gpumap_quad(SDL_Surface *s, const SDL_Rect *src, const float *quad,
 	return SDL_RenderGeometry(vulture_gpu, t, v, 4, idx, 6) == 0;
 }
 
+/* s251: s laid on the map layer as an (nx + 1) x (ny + 1) grid of vertices
+   with the texture spread evenly over it - xy: their positions on the 1x map
+   as seen (the caller placed them through the camera), a: their alphas;
+   cells clear at all four corners are left out.  The HD art when the floor
+   is (zoomed, or tilted past the art) */
+static bool vgm_mesh_draw(SDL_Texture *t, int nx, int ny, const float *xy, const Uint8 *a, bool view)
+{
+	static std::vector<SDL_Vertex> vx;
+	static std::vector<int> ix;
+	int i, j;
+
+	vx.resize((size_t) (nx + 1) * (size_t) (ny + 1));
+	ix.clear();
+	for (j = 0; j <= ny; j++)
+		for (i = 0; i <= nx; i++) {
+			size_t k = (size_t) j * (nx + 1) + i;
+			SDL_Vertex &e = vx[k];
+
+			e.position.x = view ? vgm_vx(xy[2 * k]) : xy[2 * k];
+			e.position.y = view ? vgm_vy(xy[2 * k + 1]) : xy[2 * k + 1];
+			e.color.r = e.color.g = e.color.b = 255, e.color.a = a[k];
+			e.tex_coord.x = (float) i / nx, e.tex_coord.y = (float) j / ny;
+		}
+	for (j = 0; j < ny; j++)
+		for (i = 0; i < nx; i++) {
+			int a0 = j * (nx + 1) + i;
+
+			if (!a[a0] && !a[a0 + 1] && !a[a0 + nx + 1] && !a[a0 + nx + 2])
+				continue;
+			ix.push_back(a0), ix.push_back(a0 + 1), ix.push_back(a0 + nx + 2);
+			ix.push_back(a0), ix.push_back(a0 + nx + 2), ix.push_back(a0 + nx + 1);
+		}
+	if (ix.empty())
+		return true;
+	SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+	SDL_SetTextureColorMod(t, 255, 255, 255);
+	SDL_SetTextureAlphaMod(t, 255);
+	SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+	if (SDL_RenderGeometry(vulture_gpu, t, &vx[0], (int) vx.size(), &ix[0], (int) ix.size()) != 0) {
+		if (getenv("VULTURE_SELFTEST")) /* probe */
+			vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "gpumap mesh: %s (%d vertices, %d indices)\n",
+				SDL_GetError(), (int) vx.size(), (int) ix.size());
+		return false;
+	}
+	vpp_n_calls++, vpp_n_verts += (unsigned) vx.size(); /* probe */
+	return true;
+}
+
+bool vulture_gpumap_mesh(SDL_Surface *s, int nx, int ny, const float *xy, const Uint8 *a)
+{
+	SDL_Texture *t;
+
+	if (!vulture_gpumap_on || !s || nx < 1 || ny < 1 || !xy || !a || !(t = vgm_texture(s)))
+		return false;
+	if (vgm_view || vpp_hdfloor) {
+		SDL_Texture *ht = vgm_hd_texture(s);
+
+		if (ht)
+			t = ht;
+	}
+	return vgm_mesh_draw(t, nx, ny, xy, a, vgm_view);
+}
+
+/* s251: the same mesh in the normal layer, in its turn - s: its normal map */
+void vulture_gpumap_normal_mesh(SDL_Surface *s, int nx, int ny, const float *xy, const Uint8 *a)
+{
+	vgm_nrec r;
+	vgm_mesh_t m;
+	size_t n = (size_t) (nx + 1) * (size_t) (ny + 1);
+
+	if (!vulture_gpumap_on || !s || nx < 1 || ny < 1 || !xy || !a)
+		return;
+	m.nx = nx, m.ny = ny;
+	m.xy.assign(xy, xy + 2 * n);
+	m.a.assign(a, a + n);
+	vgm_meshes.push_back(m);
+	r.s = s, r.x = r.y = 0, r.ex = false, r.sx = r.sy = 1.0, r.deg = 0.0, r.alpha = 255;
+	r.quad = false, r.holed = false;
+	r.pm = vulture_persp_save(r.pp);
+	r.mesh = (int) vgm_meshes.size() - 1;
+	vgm_nlist.push_back(r);
+}
+
 /* s183: vzoom_apply's rectangles (render space) for the map layer; NULL: none */
 void vulture_gpumap_set_zoom(const SDL_Rect *src, const SDL_Rect *dst, int k, bool exact)
 {
@@ -2641,6 +3075,13 @@ void vulture_gpu_forget(SDL_Surface *s)
 
 	if (s) /* s201: the address may come back as another surface */
 		vgm_hd_src.erase(s);
+	if (s) { /* s251 */
+		it = vgm_plane_cache.find(s);
+		if (it != vgm_plane_cache.end()) {
+			SDL_DestroyTexture(it->second.t);
+			vgm_plane_cache.erase(it);
+		}
+	}
 
 	if (!s || vgm_cache.empty())
 		return;
@@ -2860,6 +3301,10 @@ void vulture_gpumap_normal(SDL_Surface *s, int x, int y)
 	r.s = s, r.x = x, r.y = y, r.ex = false, r.sx = r.sy = 1.0, r.deg = 0.0, r.alpha = 255;
 	r.quad = false, r.holed = false;
 	r.pm = vulture_persp_save(r.pp); /* s233 */
+	if (vpp_dia && vpp_mode == 1) { /* s251 */
+		r.dia = true;
+		r.dc[0] = vpp_dcx, r.dc[1] = vpp_dcy, r.dc[2] = vpp_dhx, r.dc[3] = vpp_dhy;
+	}
 	vgm_nlist.push_back(r);
 }
 
@@ -3120,9 +3565,30 @@ void vulture_gpulit_frame(SDL_Surface *low, int lox, int loy, int FS, const shor
 			SDL_SetTextureColorMod(t, 255, 255, 255);
 			vulture_persp_restore(r.pm, r.pp); /* s233 */
 			vpp_wshade = false; /* s234: normals take no light */
+			if (r.mesh >= 0 && r.mesh < (int) vgm_meshes.size()) { /* s251: a mesh's mark */
+				const vgm_mesh_t &m = vgm_meshes[r.mesh];
+
+				SDL_SetTextureAlphaMod(t, 255);
+				SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+				vgm_mesh_draw(t, m.nx, m.ny, &m.xy[0], &m.a[0], vgm_tex_view);
+				continue;
+			}
 			if (vpp_active() && !r.holed) { /* s233: through the camera, as the map pass laid it */
 				SDL_SetTextureAlphaMod(t, 255);
 				SDL_SetTextureScaleMode(t, SDL_ScaleModeLinear);
+				if (r.dia && !r.ex && !r.quad) { /* s251: a floor square's, as its diamond */
+					SDL_Texture *pt = vgm_plane_texture(r.s, false);
+
+					if (pt) {
+						SDL_SetTextureBlendMode(pt, bm);
+						SDL_SetTextureColorMod(pt, 255, 255, 255);
+						SDL_SetTextureAlphaMod(pt, 255);
+						SDL_SetTextureScaleMode(pt, SDL_ScaleModeLinear);
+						vpp_emit_diamond(pt, r.s->w, r.s->h, (float) r.x, (float) r.y, r.dc[0], r.dc[1], r.dc[2],
+						                 r.dc[3], 255, 255, 255, 255, vgm_tex_view);
+						continue;
+					}
+				}
 				if (r.quad && r.s->w > 0 && r.s->h > 0) {
 					vpp_emit(t, r.q, (float) r.src.x / r.s->w, (float) r.src.y / r.s->h,
 					         (float) (r.src.x + r.src.w) / r.s->w, (float) (r.src.y + r.src.h) / r.s->h, 255, 255,
