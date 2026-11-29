@@ -2196,11 +2196,13 @@ static double vcam_left = 0.0;  /* an animated turn still to make (degrees) */
 static Uint32 vcam_last = 0;
 static bool vcam_rdrag = false; /* the right button is turning the camera */
 static int vcam_racc = 0;       /* how far it has dragged (px) before it turns */
+static bool vcam_loaded = false, vcam_dirty = false; /* s242: camera.txt read; a change not kept yet */
 
 static void
 vcam_turn(double deg)
 {
     vcam_total += deg; /* s238 */
+    vcam_dirty = true; /* s242 */
     vulture_view_yaw += deg;
     while (vulture_view_yaw > 45.0) {
         vulture_view_yaw -= 90.0;
@@ -2218,7 +2220,7 @@ vcam_turn(double deg)
  * VCAM_TILT_LO and VCAM_TILT_HI degrees down.  Across the art's own angle the
  * drag holds a moment (a notch of VCAM_NOTCH degrees of drag), so the usual
  * view is easy to find again; Home eases back to it and to the nearest
- * quarter turn.  Not saved: a new session starts at the option's angle.
+ * quarter turn.  s242: the turn and tilt are kept between sessions.
  */
 #define VCAM_ART_TILT 23.13 /* the art's own angle: its sine is 22/56 */
 #define VCAM_TILT_LO 15.0
@@ -2276,6 +2278,7 @@ vcam_tilt_by(double deg)
 {
     (void) vcam_tilt_now();
     vcam_traw += deg;
+    vcam_dirty = true; /* s242 */
     vcam_traw = vcam_traw < VCAM_TILT_LO - VCAM_NOTCH   ? VCAM_TILT_LO - VCAM_NOTCH
                 : vcam_traw > VCAM_TILT_HI + VCAM_NOTCH ? VCAM_TILT_HI + VCAM_NOTCH
                                                         : vcam_traw;
@@ -2290,6 +2293,86 @@ vcam_home(void)
     (void) vcam_tilt_now();
     vcam_tleft = vcam_raw_of(vcam_tilt_base()) - vcam_traw;
     vcam_left += floor(a / 90.0 + 0.5) * 90.0 - a;
+}
+
+/*
+ * IMPLEMENTATION_LOG s242: the camera remembered.  Its turn and tilt are kept
+ * per Windows user in camera.txt (beside timemode.txt) each time it comes to
+ * rest after a change, and the next session starts there.  Home is still the
+ * usual view (and that is kept too).  Probes neither read nor keep it - they
+ * start from the usual view (VULTURE_TURN turns a probe's start) - but the
+ * CAMSAVE probe, which tests it.
+ */
+static bool
+vcam_keeps(void)
+{
+    return !getenv("VULTURE_SELFTEST") || getenv("VULTURE_SELFTEST_CAMSAVE");
+}
+
+static std::string
+vcam_path(void)
+{
+    const char *la = getenv("LOCALAPPDATA");
+    char buf[700];
+
+    snprintf(buf, sizeof buf, "%s\\NetHack\\5.0\\camera.txt", la ? la : ".");
+    return buf;
+}
+
+/* the camera's whole turn now, 0 to 360 degrees */
+static double
+vcam_turn_now(void)
+{
+    double a = fmod((vulture_view_rot & 3) * 90.0 + vulture_view_yaw, 360.0);
+
+    return a < 0.0 ? a + 360.0 : a;
+}
+
+/* the turn set outright: no easing, the creatures not turned by it */
+static void
+vcam_set_turn(double a)
+{
+    int q;
+
+    a = fmod(a, 360.0);
+    a = a < 0.0 ? a + 360.0 : a;
+    q = (int) floor(a / 90.0 + 0.5);
+    vulture_view_yaw = a - q * 90.0;
+    if (vulture_view_yaw <= -45.0) /* kept within (-45, 45] */
+        vulture_view_yaw += 90.0, q--;
+    vulture_view_rot = q & 3;
+}
+
+static void
+vcam_load(void)
+{
+    const char *e = getenv("VULTURE_TURN"); /* probe: s242 a turned start */
+    double turn = 0.0, tilt = 0.0;
+    FILE *f;
+
+    vcam_loaded = true;
+    if (e)
+        vcam_set_turn(atof(e));
+    if (!vcam_keeps() || !(f = fopen(vcam_path().c_str(), "r")))
+        return;
+    if (fscanf(f, "turn %lf tilt %lf", &turn, &tilt) == 2 && turn >= 0.0 && turn <= 360.0
+        && tilt >= VCAM_TILT_LO - 0.01 && tilt <= VCAM_TILT_HI + 0.01) {
+        vcam_set_turn(turn);
+        vcam_traw = vcam_raw_of(tilt);
+    }
+    fclose(f);
+}
+
+static void
+vcam_save(void)
+{
+    FILE *f;
+
+    vcam_dirty = false;
+    if (!vcam_keeps() || !(f = fopen(vcam_path().c_str(), "w")))
+        return;
+    fprintf(f, "turn %.2f\ntilt %.2f\n", vcam_turn_now(), vcam_tilt_now());
+    fclose(f);
 }
 
 static bool
@@ -2309,6 +2392,10 @@ vcam_tick(void)
 
     vcam_last = now;
     dt = dt > 0.1 ? 0.1 : dt < 0.0 ? 0.0 : dt;
+    if (!vcam_loaded) /* s242: where the camera was left last time */
+        vcam_load();
+    if (vcam_dirty && !vcam_rdrag && !vcam_busy(now)) /* s242: at rest after a change - kept */
+        vcam_save();
     if (fabs(vcam_tleft) <= 0.05) /* s241: a tilt easing back (Home) */
         vcam_tleft = 0.0;
     else {
@@ -9370,6 +9457,54 @@ vcam_tilt_probe_tick(Uint32 now)
     }
 }
 
+/* probe: s242 - VULTURE_SELFTEST_CAMSAVE=1 turns and tilts the camera and
+   logs camera.txt once it is kept; =2 (the next run) logs where the camera
+   started and shoots it, then Home, and logs the file again */
+static Uint32 vcam_save_probe_t = 0;
+static int vcam_save_probe_n = 0;
+
+static void
+vcam_save_probe_tick(Uint32 now)
+{
+    int n = vcam_save_probe_n, run = atoi(getenv("VULTURE_SELFTEST_CAMSAVE"));
+    char buf[200] = "(none)";
+    FILE *f;
+
+    if (now - vcam_save_probe_t < (n ? 700u : 2500u))
+        return;
+    vcam_save_probe_t = SDL_GetTicks();
+    vcam_save_probe_n++;
+    if (n == 0) {
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camsave probe: run %d starts at turn %.2f, tilt %.2f\n", run,
+                          vcam_turn_now(), vcam_tilt_now());
+        if (run == 2)
+            vcam_tilt_probe_shot("camsave_start");
+        if (run == 1)
+            vcam_turn(37.0), vcam_tilt_by(8.0);
+        else
+            vcam_home();
+        levwin->force_redraw();
+        return;
+    }
+    if ((f = fopen(vcam_path().c_str(), "r")) != NULL) {
+        size_t k = fread(buf, 1, sizeof buf - 1, f);
+
+        buf[k] = 0;
+        fclose(f);
+        for (k = 0; buf[k]; k++)
+            if (buf[k] == '\n' || buf[k] == '\r')
+                buf[k] = ' ';
+    }
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camsave probe: run %d, now turn %.2f tilt %.2f; camera.txt: %s\n",
+                      run, vcam_turn_now(), vcam_tilt_now(), buf);
+    if (n >= 2) {
+        if (run == 2)
+            vcam_tilt_probe_shot("camsave_home");
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camsave probe: done\n");
+        vcam_save_probe_t = 0;
+    }
+}
+
 /* probe: s236 - VULTURE_SELFTEST_PANFAR: a middle drag far past the known
    map each way, pushed as mouse motion: the camera must stop over what you
    know (vcam_clamp logs each hold) */
@@ -12234,6 +12369,8 @@ vulture_idle_bob(bool at_map)
         vcam_drag_probe_tick(now);
     if (vcam_tilt_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s241 */
         vcam_tilt_probe_tick(now);
+    if (vcam_save_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s242 */
+        vcam_save_probe_tick(now);
     if (vcam_pan_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s236 */
         vcam_pan_probe_tick(now);
     if (vspr_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s238 */
@@ -15527,6 +15664,8 @@ vselftest(void)
             vcam_drag_probe_t = SDL_GetTicks(), vcam_drag_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_TILT")) /* probe: s241 tilting the camera */
             vcam_tilt_probe_t = SDL_GetTicks(), vcam_tilt_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_CAMSAVE")) /* probe: s242 the camera remembered */
+            vcam_save_probe_t = SDL_GetTicks(), vcam_save_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_PANFAR")) /* probe: s236 a drag far out */
             vcam_pan_probe_t = SDL_GetTicks(), vcam_pan_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_SPRTURN")) /* probe: s238 sprites turned */
@@ -22641,8 +22780,8 @@ levelwin::handle_keydown_event(window *target, void *result, int sym, int mod,
 
     /* Vulture mod (IMPLEMENTATION_LOG §62): turn the view a quarter at a
      * time.  Level window only (same reasoning as F7/F8: never fires inside
-     * a menu or prompt), takes no game time, not saved - a new session
-     * starts at the stock angle. */
+     * a menu or prompt), takes no game time; s242: kept between sessions
+     * (camera.txt). */
     case SDLK_PAGEUP:
     case SDLK_PAGEDOWN:
         if (vpp_wanted() && vulture_gpumap_valid()) { /* s236: turned smoothly, through the camera */
@@ -22652,6 +22791,7 @@ levelwin::handle_keydown_event(window *target, void *result, int sym, int mod,
         }
         vulture_view_rot = (vulture_view_rot + ((sym == SDLK_PAGEUP) ? 3 : 1))
                            & 3;
+        vcam_dirty = true; /* s242 */
         force_redraw();
         pline("View turned to %d degrees.  (PageUp/PageDown)",
               vulture_view_rot * 90);

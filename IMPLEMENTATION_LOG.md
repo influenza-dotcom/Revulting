@@ -5212,6 +5212,25 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   6 to 14 ms, the light layer being remade).
 - Image: deliverables/screens/s241_camera_tilt.png.
 
+### 242. The camera remembered
+
+- Asked for (from the list after 241): remember the camera's angle between
+  sessions.  The turn and the tilt are kept per Windows user in
+  camera.txt, beside timemode.txt and effects.txt, each time the camera
+  comes to rest after a change (a drag let go, an easing turn or Home
+  finished), and the next session starts there.
+- Home is still the usual view - the option's tilt, the nearest quarter
+  turn - and that is kept too.  Without the camera (perspective 0) the
+  quarter turns of PageUp / PageDown are kept the same way.
+- The turn is set outright on loading (vcam_set_turn): no easing, and the
+  creatures are not turned by it (vcam_total untouched).
+- Probes neither read nor keep it - each starts from the usual view, and
+  VULTURE_TURN turns a probe's start - but the CAMSAVE probe, which tests
+  it: =1 turns 37 and tilts to 29.13 and logs the file once kept; =2 (the
+  next run) logs where it started (37.00, 29.13), shoots it, then Home
+  (the file: 0.00, 23.13).  An ordinary probe after them left the file as
+  it was.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.
