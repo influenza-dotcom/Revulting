@@ -5231,6 +5231,75 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   (the file: 0.00, 23.13).  An ordinary probe after them left the file as
   it was.
 
+### 243. The depth blur follows the tilt
+
+- From the list after 241.  The depth blur (205) softened the same band of
+  the screen above and below you at every tilt.  Looking down from above,
+  though, little is nearer or farther than you; looking low across the
+  floor, much more is.
+- How far the floor is from row to row goes as 1/tan of the tilt (2.34 at
+  the art's 23.13).  vgm_dof_pass divides the in-focus band and its fade by
+  that over the art's, held to 0.1 - 1.4 times: the usual view is as it was;
+  at 15 degrees the sharp band is 17% of the screen each way (24% before);
+  from about 40 degrees nothing on the screen is out of focus and the pass
+  is skipped, so it costs nothing there.
+- Probe: VULTURE_DOF_LOG logs the band at each new tilt.  With the TILT
+  probe (1080 px high, you at about 530): at 23 x1.01, sharp 257 px each
+  way, fading over 214 (as before: 24% and 20%); at 15 and 10 x1.40, 185
+  and 154; at 30 x0.74, 350; from 44.4 none blurred.  The TILT probe also
+  shoots each fixed tilt without the blur (tilt_at_NN_nodof) - though in
+  its small start room the bands it would soften are black void.
+
+### 244. Furniture as solid as the creatures; rims on the rest
+
+- From the list after 241.  An altar, a fountain, a throne, a sink, a grave,
+  the stairs up and the ladder up turn in depth with the camera like the
+  creatures (238) and, where you can see them, catch the lights on their
+  edges like them (239) - vfurn_put, in step 2 of the map, through
+  vtw_put_tile_x.  The ways down are holes in the floor and stay as they
+  were; doors keep their own drawing (235).
+- The three things 240 left without a rim have one: a box with its lid up
+  (on its body), a boulder rolling in, a thing in the air (thrown or fired,
+  the thinner band of things).  A sprite drawn turned (the boulder rolling,
+  a dagger spinning) is given the edge that faces the light once turned
+  (vrim_lay).  Things in the air are drawn on the overlay, where the GPU's
+  ADD blend is not to be had: the rim is added there by hand
+  (vrim_add_cpu); the overlay is premultiplied, so adding to its colour and
+  keeping its alpha is adding light.
+- The rim's mask closes the shape's coverage first (a 3x3 dilate, then
+  erode): a fountain's plume is a dithered spray, every speckle of it was an
+  edge, and the light washed the whole plume pale; now it is one shape, lit
+  on its outline.  Solid sprites hardly change (1 px notches).
+- Probe VULTURE_SELFTEST_FURN: furniture set round you (as LIFE sets it),
+  then the room held turned -32, 0 and +32 degrees, and at 0 without the
+  rims.  VULTURE_RIM_DEBUG with LID, ARC and FALL shows the new rims at
+  full strength.
+
+### 245. Rings on the floor lie flat at every tilt
+
+- From the list after 241: the older effects checked at the new angles - the
+  probes SPELL, IMPACT, GHOST, WATER, ARC and FALL at 15, 45 and 70 degrees.
+  Rays, explosions' fire, blows, last-seen ghosts, reflections, throws,
+  bodies falling and boulders rolling sit right at every tilt.
+- What did not: the rings and puffs drawn on the overlay kept the squash of
+  the art's angle, so from above a shock wave was a flat oval on a floor
+  that was nearly round, and low down too round.  vfx_flat(base) gives the
+  squash at the camera's tilt for a shape drawn base-flat at the art's: a
+  true circle on the floor (base 22/56) comes out exact at every tilt (the
+  sine of the tilt), and a shape drawn rounder (the click rings, 0.5) is as
+  it was at the usual view and meets the floor's squash as the camera rises.
+- Used by: the shock waves (spells, explosions), noise rings, the click
+  markers (ring, ticks, the X, the item sparkles, the stairs spiral, the
+  move chevrons), dust puffs, a magic portal's swirl, the level-up spiral,
+  the impact burst, a spell's pool of light, a thrown thing's shadow, a
+  fountain's glow.
+- The SPELL and IMPACT probes again at 23, 45 and 70: at 23 every ring is
+  as it was; at 45 they are rounder, at 70 nearly round, lying on the floor
+  under the fire and the blows.
+- Probe runs: menu_probe.ps1 now clears VULTURE_TILT, _TURN, _RIM_DEBUG,
+  _DOF_LOG, _PERSP and _NO_DOF before each run - set in one run's Extra they
+  carried into the next runs of the same script.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

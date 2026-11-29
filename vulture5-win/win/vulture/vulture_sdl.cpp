@@ -517,6 +517,7 @@ static bool vpp_hdfloor = false;                      /* tilted past the art: th
 static SDL_Texture *vgm_dof_t[3] = { NULL, NULL, NULL }; /* s205: the map halved, quartered, eighthed */
 static int vgm_dof_w = 0, vgm_dof_h = 0;
 static int vgm_focus_y = -1; /* s205: where the camera focuses (you), 1x map space; < 0: the middle */
+#define VGM_DOF_KMAX 1.4 /* s243: the most the low view deepens the blur (x the art's) */
 static SDL_Texture *vgm_bl_t[4] = { NULL, NULL, NULL, NULL }; /* s212: bloom - the map halved .. /16 */
 static int vgm_bl_w = 0, vgm_bl_h = 0;
 static Uint8 vgm_grade[3] = { 255, 255, 255 }; /* s212: the area's colour grade (a multiply) */
@@ -1977,6 +1978,36 @@ static void vgm_dof_pass(void)
 	for (k = 0; k < 3; k++)
 		if (!vgm_dof_t[k])
 			return;
+	fy = vgm_focus_y >= 0 ? vgm_focus_y : H / 2;
+	if (vgm_focus_y >= 0 && vgm_tex_view) /* s201: drawn at the zoom */
+		fy = (int) vgm_vy((float) fy);
+	else if (vgm_focus_y >= 0 && vgm_zoom && vgm_zsrc.h > 0)
+		fy = vgm_zdst.y + (fy - vgm_zsrc.y) * vgm_zdst.h / vgm_zsrc.h;
+	{ /* s243: as the camera tilts.  How far the floor is from row to row goes as
+	     1/tan of the tilt: looking down from above little is near or far (no
+	     blur at all from about 45 degrees), looking low across it much (more) */
+		double kd = vpp_live && vpp_se > 0.05f ? (double) (vpp_ce / vpp_se) / 2.3408 : 1.0;
+
+		kd = kd < 0.1 ? 0.1 : kd > VGM_DOF_KMAX ? VGM_DOF_KMAX : kd;
+		band = (int) (H * band_pct / 100 / kd), ramp = (int) (H * 20 / 100 / kd);
+		ramp = ramp < 8 ? 8 : ramp;
+		{ /* probe: VULTURE_DOF_LOG - the band at each new tilt */
+			static int lg = -1;
+			static float last = -1.0f;
+
+			if (lg < 0)
+				lg = getenv("VULTURE_DOF_LOG") ? 1 : 0;
+			if (lg && fabsf(vpp_se - last) > 0.001f) {
+				last = vpp_se;
+				vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__,
+				                  "dof: tilt %.1f, x%.2f the art's depth: in focus %d px each way, fading over %d (of %d, you at %d)%s\n",
+				                  asinf(vpp_se) * 57.29578f, kd, band, ramp, H, fy,
+				                  band >= (fy > H - fy ? fy : H - fy) + 8 ? " - none blurred" : "");
+			}
+		}
+		if (band >= (fy > H - fy ? fy : H - fy) + 8)
+			return; /* none of the screen is out of focus */
+	}
 	for (k = 0; k < 3; k++) { /* down: each step averages 2x2 */
 		SDL_SetRenderTarget(vulture_gpu, vgm_dof_t[k]);
 		SDL_SetTextureBlendMode(prev, SDL_BLENDMODE_NONE);
@@ -1986,12 +2017,6 @@ static void vgm_dof_pass(void)
 	}
 	SDL_SetRenderTarget(vulture_gpu, vgm_out);
 	SDL_RenderSetClipRect(vulture_gpu, NULL);
-	fy = vgm_focus_y >= 0 ? vgm_focus_y : H / 2;
-	if (vgm_focus_y >= 0 && vgm_tex_view) /* s201: drawn at the zoom */
-		fy = (int) vgm_vy((float) fy);
-	else if (vgm_focus_y >= 0 && vgm_zoom && vgm_zsrc.h > 0)
-		fy = vgm_zdst.y + (fy - vgm_zsrc.y) * vgm_zdst.h / vgm_zsrc.h;
-	band = H * band_pct / 100, ramp = H * 20 / 100;
 	SDL_SetTextureBlendMode(prev, SDL_BLENDMODE_BLEND);
 	SDL_SetTextureScaleMode(prev, SDL_ScaleModeLinear);
 	SDL_SetTextureColorMod(prev, 255, 255, 255);

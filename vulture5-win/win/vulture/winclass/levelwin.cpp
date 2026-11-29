@@ -1157,6 +1157,7 @@ vspr_turned(SDL_Surface *s, SDL_Surface *nm, int b, bool normal)
  * figure is picked out against the dark.  Kept per sprite and direction.
  */
 static int vrim_j = -1, vrim_i = -1; /* the creature being drawn (step 5 of the map), or none */
+static int vrim_deep = 3;            /* s244: its band (px): 3 a creature or furniture, 2 a thing */
 static bool vrim_off = false;        /* probe: s239 the same frame without */
 static std::map<std::pair<SDL_Surface *, int>, SDL_Surface *> vrim_masks;
 struct vrim_t {
@@ -1236,7 +1237,7 @@ vrim_mask(SDL_Surface *s, int dir, int deep)
     SDL_LockSurface(c);
     SDL_LockSurface(o);
     {
-        std::vector<float> A((size_t) w * h), B5, Bd;
+        std::vector<float> A((size_t) w * h), Ac, B5, Bd;
         float K = deep >= 3 ? 4.5f : 3.5f; /* the edge pixel of a straight edge full; the next ~0.7 (3) or ~0.45 (2) */
 
         for (y = 0; y < h; y++)
@@ -1247,11 +1248,40 @@ vrim_mask(SDL_Surface *s, int dir, int deep)
 
                 A[(size_t) y * w + x] = sum < 90 && pa < 200 ? 0.0f : pa / 255.0f;
             }
-        vrim_blur(A, B5, w, h, 2);
+        { /* s244: the shape's coverage closed (a 3x3 dilate, then erode) - a
+             dithered spray, a fountain's plume, is one shape lit on its
+             outline, where every speckle was an edge and the light washed
+             the whole plume pale */
+            std::vector<float> Dl((size_t) w * h);
+            int qx, qy;
+
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++) {
+                    float m = 0.0f;
+
+                    for (qy = y - 1; qy <= y + 1; qy++)
+                        for (qx = x - 1; qx <= x + 1; qx++)
+                            if (qx >= 0 && qx < w && qy >= 0 && qy < h && A[(size_t) qy * w + qx] > m)
+                                m = A[(size_t) qy * w + qx];
+                    Dl[(size_t) y * w + x] = m;
+                }
+            Ac.assign((size_t) w * h, 0.0f);
+            for (y = 0; y < h; y++)
+                for (x = 0; x < w; x++) {
+                    float m = 1.0f;
+
+                    for (qy = y - 1; qy <= y + 1; qy++)
+                        for (qx = x - 1; qx <= x + 1; qx++)
+                            if (qx >= 0 && qx < w && qy >= 0 && qy < h && Dl[(size_t) qy * w + qx] < m)
+                                m = Dl[(size_t) qy * w + qx];
+                    Ac[(size_t) y * w + x] = m;
+                }
+        }
+        vrim_blur(Ac, B5, w, h, 2);
         if (deep >= 3)
             Bd = B5;
         else
-            vrim_blur(A, Bd, w, h, 1);
+            vrim_blur(Ac, Bd, w, h, 1);
 #define VRIM_AT(B, xx, yy) ((xx) >= 0 && (xx) < w && (yy) >= 0 && (yy) < h ? (B)[(size_t) (yy) * w + (xx)] : 0.0f)
         for (y = 0; y < h; y++)
             for (x = 0; x < w; x++) {
@@ -1284,26 +1314,104 @@ vrim_mask(SDL_Surface *s, int dir, int deep)
     return o;
 }
 
+/* s244: the overlay pass - mask m (vrim_mask's: white, its alpha the rim)
+   added in (r, g, b) at al onto vulture_screen in vtx_blit's pose (scaled
+   about the feet, turned deg clockwise about them).  There the GPU's ADD
+   blend is not to be had; the overlay is premultiplied, so adding to its
+   colour and keeping its alpha is adding light */
+static void
+vrim_add_cpu(SDL_Surface *m, int dx, int dy, double sx, double sy, double deg, Uint8 r, Uint8 g, Uint8 b, int al)
+{
+    SDL_Surface *d = vulture_screen;
+    double rad = deg * 3.14159265358979 / 180.0, c = cos(rad), s = sin(rad), ax, ay;
+    double mnx = 1e9, mny = 1e9, mxx = -1e9, mxy = -1e9;
+    int w, h, k, X, Y, X0, Y0, X1, Y1, rs, gs, bs;
+
+    if (!d || !m || d->format->BytesPerPixel != 4 || m->format->BytesPerPixel != 4 || sx <= 0.0 || sy <= 0.0
+        || al <= 0)
+        return;
+    w = m->w, h = m->h, ax = w / 2.0, ay = (double) h;
+    for (k = 0; k < 4; k++) {
+        double qx = ((k & 1) ? w - ax : -ax) * sx, qy = ((k & 2) ? h - ay : -ay) * sy;
+        double px = qx * c - qy * s, py = qx * s + qy * c;
+
+        mnx = px < mnx ? px : mnx, mxx = px > mxx ? px : mxx;
+        mny = py < mny ? py : mny, mxy = py > mxy ? py : mxy;
+    }
+    X0 = (int) floor(dx + ax + mnx) - 1, Y0 = (int) floor(dy + ay + mny) - 1;
+    X1 = (int) ceil(dx + ax + mxx) + 1, Y1 = (int) ceil(dy + ay + mxy) + 1;
+    X0 = X0 < 0 ? 0 : X0, Y0 = Y0 < 0 ? 0 : Y0;
+    X1 = X1 > d->w ? d->w : X1, Y1 = Y1 > d->h ? d->h : Y1;
+    if (X0 >= X1 || Y0 >= Y1)
+        return;
+    rs = d->format->Rshift, gs = d->format->Gshift, bs = d->format->Bshift;
+    SDL_LockSurface(d);
+    SDL_LockSurface(m);
+    for (Y = Y0; Y < Y1; Y++) {
+        Uint32 *row = (Uint32 *) ((Uint8 *) d->pixels + (size_t) Y * d->pitch);
+
+        for (X = X0; X < X1; X++) {
+            double rx = X + 0.5 - (dx + ax), ry = Y + 0.5 - (dy + ay);
+            double u = (rx * c + ry * s) / sx + ax - 0.5, v = (-rx * s + ry * c) / sy + ay - 0.5;
+            int x0 = (int) floor(u), y0 = (int) floor(v), q;
+            double fx = u - x0, fy = v - y0, a = 0.0;
+
+            if (x0 < -1 || y0 < -1 || x0 >= w || y0 >= h)
+                continue;
+            for (q = 0; q < 4; q++) {
+                int xx = x0 + (q & 1), yy = y0 + (q >> 1);
+
+                if (xx >= 0 && yy >= 0 && xx < w && yy < h)
+                    a += (double) (vspr_px(m, xx, yy) >> 24) * ((q & 1) ? fx : 1.0 - fx)
+                         * ((q >> 1) ? fy : 1.0 - fy);
+            }
+            if (a < 1.0)
+                continue;
+            a *= al / (255.0 * 255.0);
+            {
+                Uint32 px = row[X];
+                int R = (int) ((px >> rs) & 255) + (int) (r * a + 0.5);
+                int G = (int) ((px >> gs) & 255) + (int) (g * a + 0.5);
+                int B = (int) ((px >> bs) & 255) + (int) (b * a + 0.5);
+
+                px &= ~(((Uint32) 255 << rs) | ((Uint32) 255 << gs) | ((Uint32) 255 << bs));
+                row[X] = px | ((Uint32) (R > 255 ? 255 : R) << rs) | ((Uint32) (G > 255 ? 255 : G) << gs)
+                         | ((Uint32) (B > 255 ? 255 : B) << bs);
+            }
+        }
+    }
+    SDL_UnlockSurface(m);
+    SDL_UnlockSurface(d);
+}
+
 /* s239/s240: img, drawn at (dx, dy) in this pose on square (j, i), catches
-   the two strongest lights reaching it on its edges toward them */
+   the two strongest lights reaching it on its edges toward them.  s244: a
+   sprite turned deg is given the edge that faces the light once turned (a
+   boulder rolling, a dagger spinning); in the overlay pass (a thing in the
+   air) the rim is added by hand */
 static void
 vrim_lay(SDL_Surface *img, int dx, int dy, double sx, double sy, double deg, int j, int i, int deep)
 {
     vrim_t rl[2];
-    int nl, k;
+    int nl, k, turn = (int) floor(deg / 45.0 + 0.5);
     SDL_Surface *rm;
 
-    if (!vulture_gpumap_on || vrim_off || !img || j < 0)
+    if (vrim_off || !img || j < 0 || (!vulture_gpumap_on && !vulture_gpumap_valid()))
         return;
     nl = vrim_lights(j, i, rl);
-    for (k = 0; k < nl; k++)
-        if ((rm = vrim_mask(img, rl[k].dir, deep)) != NULL) {
-            SDL_SetSurfaceColorMod(rm, rl[k].r, rl[k].g, rl[k].b);
-            SDL_SetSurfaceAlphaMod(rm, (Uint8) rl[k].al);
-            vtx_blit(rm, dx, dy, sx, sy, deg, false, rl[k].al);
-            SDL_SetSurfaceColorMod(rm, 255, 255, 255);
-            SDL_SetSurfaceAlphaMod(rm, 255);
+    for (k = 0; k < nl; k++) {
+        if ((rm = vrim_mask(img, (rl[k].dir - turn) & 7, deep)) == NULL)
+            continue;
+        if (!vulture_gpumap_on) {
+            vrim_add_cpu(rm, dx, dy, sx, sy, deg, rl[k].r, rl[k].g, rl[k].b, rl[k].al);
+            continue;
         }
+        SDL_SetSurfaceColorMod(rm, rl[k].r, rl[k].g, rl[k].b);
+        SDL_SetSurfaceAlphaMod(rm, (Uint8) rl[k].al);
+        vtx_blit(rm, dx, dy, sx, sy, deg, false, rl[k].al);
+        SDL_SetSurfaceColorMod(rm, 255, 255, 255);
+        SDL_SetSurfaceAlphaMod(rm, 255);
+    }
 }
 
 /* s240: a thing on the floor you can see catches the light too - a thinner
@@ -1354,7 +1462,7 @@ vtw_put_tile_x(int x, int y, int tile_id, int face, double sx, double sy,
     }
     vtx_blit(img, dx, y + tile->ymod, sx, sy, deg, red, alpha);
     if (vrim_j >= 0 && alpha >= 200) /* s239: its edges toward the lights catch them */
-        vrim_lay(img, dx, y + tile->ymod, sx, sy, deg, vrim_j, vrim_i, 3);
+        vrim_lay(img, dx, y + tile->ymod, sx, sy, deg, vrim_j, vrim_i, vrim_deep);
     if (vulture_normal_capture && vulture_gpumap_on) { /* s185: recorded for the GPU */
         SDL_Surface *nm = tnm ? tnm : vulture_get_tile_normal(tile_id, flipped);
 
@@ -1371,6 +1479,32 @@ vtw_put_tile_x(int x, int y, int tile_id, int face, double sx, double sy,
             vulture_screen = save;
         }
     }
+}
+
+/*
+ * IMPLEMENTATION_LOG s244: the furniture as solid as the creatures.  What
+ * stands on a square - an altar, a fountain, a throne, a sink, a grave,
+ * the stairs and the ladder up - turns in depth with the camera like
+ * the creatures (s238) and, where you can see it, catches the lights on its
+ * edges like them (s239).  The ways down are holes in the floor: as they were.
+ */
+static bool
+vfurn_stands(int furn)
+{
+    return furn == V_MISC_ALTAR || furn == V_MISC_FOUNTAIN || furn == V_MISC_THRONE || furn == V_MISC_SINK
+           || furn == V_MISC_GRAVE || furn == V_MISC_STAIRS_UP || furn == V_MISC_LADDER_UP;
+}
+
+/* step 2 of the map: furniture that stands, turned and lit; false: not such */
+static bool
+vfurn_put(int x, int y, int j, int i, int furn)
+{
+    if (!vulture_gpumap_on || !vfurn_stands(furn))
+        return false;
+    vrim_j = isok(j, i) && cansee(j, i) ? j : -1, vrim_i = i;
+    vtw_put_tile_x(x, y, furn, 0, 1.0, 1.0, 0.0, false, 255);
+    vrim_j = vrim_i = -1;
+    return true;
 }
 
 
@@ -2659,16 +2793,40 @@ vfx_click(int x, int y, int sub, bool up)
 
 #define VCK_PI 3.14159265358979
 
+/*
+ * IMPLEMENTATION_LOG s245: rings on the floor lie flat at the camera's tilt.
+ * The overlay's rings, ripples, puffs and pools were squashed by a fixed
+ * amount for the art's own angle; seen from higher up a circle on the floor
+ * is rounder (from straight above, round), seen lower flatter.  base: how
+ * flat it is drawn at the art's angle; the answer meets the floor's own
+ * squash (the sine of the tilt) as the camera rises, so a true circle
+ * (base 22/56) is exact at every tilt and a rounder-drawn one stays as
+ * it was at the usual view.
+ */
+static double
+vfx_flat(double base)
+{
+    double s, s0 = 22.0 / 56.0;
+
+    if (!vulture_persp_live())
+        return base;
+    s = sin(vpp_tilt() * VCK_PI / 180.0);
+    if (s <= s0)
+        return base * s / s0;
+    return base + (1.0 - base) * (s - s0) / (1.0 - s0);
+}
+
 /* a flattened ring of glow dots (with a dark under-ring so it reads on
    bright floors) */
 static void
 vfx_ring(int sx, int sy, double rad, const vfx_ent &e, int alpha)
 {
     int k, n = rad > 14 ? 32 : 20;
+    double fl = vfx_flat(0.5); /* s245 */
 
     for (k = 0; k < n; k++) {
         double a = 2 * VCK_PI * k / n;
-        int px = sx + (int) (rad * cos(a)), py = sy + (int) (rad * 0.5 * sin(a));
+        int px = sx + (int) (rad * cos(a)), py = sy + (int) (rad * fl * sin(a));
 
         vfx_glowdot(px, py + 1, 0, 0, 0, alpha / 2);
         vfx_glowdot(px, py, e.r, e.g, e.b, alpha);
@@ -2696,6 +2854,7 @@ vfx_draw_click(const vfx_ent &e, double age, int sx, int sy)
 {
     double pop = age < 0.18 ? age / 0.18 : 1.0;
     double ease = 1 - (1 - age) * (1 - age);
+    double fl = vfx_flat(0.5), fl6 = vfx_flat(0.6); /* s245: flat on the floor at the camera's tilt */
     int alpha = (int) (255 * (age < 0.6 ? 1.0 : (1.0 - age) / 0.4));
     int k, j;
 
@@ -2708,14 +2867,14 @@ vfx_draw_click(const vfx_ent &e, double age, int sx, int sy)
         for (k = 0; k < 4; k++) {
             double a = rot + k * VCK_PI / 2, d = 42 - 26 * ease;
 
-            vfx_dline(sx + d * cos(a), sy + d * 0.5 * sin(a),
-                      sx + (d + 9) * cos(a), sy + (d + 9) * 0.5 * sin(a), e, alpha);
+            vfx_dline(sx + d * cos(a), sy + d * fl * sin(a),
+                      sx + (d + 9) * cos(a), sy + (d + 9) * fl * sin(a), e, alpha);
         }
         if (age > 0.25) {
             double s = 7 * (age < 0.4 ? (age - 0.25) / 0.15 : 1.0);
 
-            vfx_dline(sx - s, sy - s * 0.6, sx + s, sy + s * 0.6, e, alpha);
-            vfx_dline(sx - s, sy + s * 0.6, sx + s, sy - s * 0.6, e, alpha);
+            vfx_dline(sx - s, sy - s * fl6, sx + s, sy + s * fl6, e, alpha);
+            vfx_dline(sx - s, sy + s * fl6, sx + s, sy - s * fl6, e, alpha);
         }
         break;
     }
@@ -2737,7 +2896,7 @@ vfx_draw_click(const vfx_ent &e, double age, int sx, int sy)
         for (k = 0; k < 6; k++) {
             double a = k * VCK_PI / 3 + age * 2;
 
-            vfx_glowdot(sx + (int) (18 * cos(a)), sy + (int) (9 * sin(a) - 38 * age),
+            vfx_glowdot(sx + (int) (18 * cos(a)), sy + (int) (18 * fl * sin(a) - 38 * age),
                         255, 245, 200, alpha * 2 / 3);
         }
         vfx_dline(sx, ay - 12, sx, ay, e, alpha);
@@ -2764,7 +2923,7 @@ vfx_draw_click(const vfx_ent &e, double age, int sx, int sy)
             double r = 30 * (1 - f) * (1 - 0.45 * ease) + 3;
 
             vfx_glowdot(sx + (int) (r * cos(a)),
-                        sy + (int) (r * 0.5 * sin(a) + dir * (f * 14 * ease - 4)),
+                        sy + (int) (r * fl * sin(a) + dir * (f * 14 * ease - 4)),
                         e.r, e.g, e.b, (int) (alpha * (0.4 + 0.6 * (1 - f))));
         }
         break;
@@ -2791,7 +2950,7 @@ vfx_draw_click(const vfx_ent &e, double age, int sx, int sy)
         vfx_ring(sx, sy, rad, e, alpha);
         for (k = 0; k < 4; k++) {
             double a = VCK_PI / 4 + k * VCK_PI / 2;
-            double ux = cos(a), uy = sin(a) * 0.5;
+            double ux = cos(a), uy = sin(a) * fl;
             double dist = 46 - 30 * ease, len = 7;
 
             for (j = -3; j <= 3; j++) {
@@ -3411,7 +3570,7 @@ vmagic_motes(int cx, int cy, int vx, int vy)
                     double rr = 20 - 8 * ph;
 
                     px = sx + (int) (rr * cos(a));
-                    py = sy - 8 + (int) (rr * 0.5 * sin(a)) - (int) (26 * ph);
+                    py = sy - 8 + (int) (rr * vfx_flat(0.5) * sin(a)) - (int) (26 * ph);
                 } else { /* rising, swaying */
                     px = sx + (int) (12 * sin(seed * 9.0) + 4 * sin(t * 2.3 + k));
                     py = sy - 4 - (int) (40 * ph);
@@ -3553,7 +3712,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                 if (ph <= 0.0 || ph >= 1.0)
                     continue;
                 px3 = sx + (int) (rr * cos(ang));
-                py3 = sy - 6 + (int) (rr * 0.45 * sin(ang)) - (int) (110 * ph);
+                py3 = sy - 6 + (int) (rr * vfx_flat(0.45) * sin(ang)) - (int) (110 * ph);
                 al3 = (int) (255 * sin(3.14159265358979 * ph) * (1.0 - age * 0.4));
                 vfx_glowdot(px3, py3, 255, (Uint8) (205 + 40 * (k3 & 1)), 120, al3);
                 vfx_glowdot(px3 + 1, py3 - 1, 255, 250, 210, al3 / 2); /* a bright core */
@@ -3569,7 +3728,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                 double a = k2 * 6.2832 / nd + e.x * 0.7 + e.y * 1.3;
                 int al = (int) ((1.0 - age) * (110 + 12 * e.sub));
 
-                vfx_glowdot(sx + (int) (rr * cos(a)), sy + (int) (rr * 0.5 * sin(a)) - (int) (7 * age),
+                vfx_glowdot(sx + (int) (rr * cos(a)), sy + (int) (rr * vfx_flat(0.5) * sin(a)) - (int) (7 * age),
                             e.r, e.g, e.b, al > 230 ? 230 : al);
             }
             continue;
@@ -3587,7 +3746,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
             for (k2 = 0; k2 < 24; k2++) {
                 double an = 2 * 3.14159265358979 * k2 / 24;
 
-                vfx_glowdot(sx + (int) (rad * cos(an)), sy - 26 + (int) (rad * 0.6 * sin(an)),
+                vfx_glowdot(sx + (int) (rad * cos(an)), sy - 26 + (int) (rad * vfx_flat(0.6) * sin(an)),
                             e.r, e.g, e.b, a);
             }
             if (age < 0.35) {
@@ -3625,7 +3784,7 @@ vfx_draw(int cx, int cy, int vx, int vy)
                 if (f <= 0)
                     continue;
                 ea = 1.0 - (1.0 - f) * (1.0 - f);
-                rw = e.sub * ea * 79.0 / 10.0, rh = e.sub * ea * 31.0 / 10.0;
+                rw = e.sub * ea * 79.0 / 10.0, rh = rw * vfx_flat(31.0 / 79.0); /* s245 */
                 al = (int) ((ring ? 110 : 190) * (1.0 - f));
                 n2 = 24 + (int) (rw / 4);
                 for (k2 = 0; k2 < n2; k2++) {
@@ -4777,7 +4936,7 @@ vsp_draw_ray(int x, int y, const vsp_cell_t &c, Uint32 now, double t, double dt)
     ax = sx - hx, ay = py - hy, bx = sx + hx, by = py + hy;
 
     /* its glow on the floor (the light layer adds the real light) */
-    vsp_blob(sx, sy, vl_on ? 34 : 46, s.hr, s.hg, s.hb, (int) ((vl_on ? 34 : 62) * hf), true, 0.5);
+    vsp_blob(sx, sy, vl_on ? 34 : 46, s.hr, s.hg, s.hb, (int) ((vl_on ? 34 : 62) * hf), true, vfx_flat(0.5));
     if (ty == 4) { /* death: a dark core in a violet haze */
         for (k = -1; k <= 1; k++)
             vsp_blob((int) (sx + hx * 0.66 * k), (int) (py + hy * 0.66 * k), 15, s.hr, s.hg, s.hb,
@@ -4918,7 +5077,7 @@ vsp_draw_waves(Uint32 now)
             continue;
         vsp_waves[n++] = w;
         ea = 1.0 - (1.0 - age) * (1.0 - age) * (1.0 - age);
-        rw = w.rad * 79.0 * ea, rh = w.rad * 31.0 * ea;
+        rw = w.rad * 79.0 * ea, rh = rw * vfx_flat(31.0 / 79.0); /* s245 */
         al = (int) (220 * (1.0 - age) * (rw < 30.0 ? rw / 30.0 : 1.0)); /* s203: it blooms from dim */
         vsp_screen(w.x, w.y, &sx, &sy);
         m = 48 + (int) (rw * 0.6); /* close enough to read as one ring, not dots */
@@ -5648,7 +5807,7 @@ vfl_draw_arc(Uint32 now, Uint8 r, Uint8 g, Uint8 b)
         return;
     vfl_path(s, &px, &py);
     lift = vfl_lift(s);
-    vsp_blob(px, py + 3, 8.5 - lift / 16.0, 0, 0, 0, (int) (125 * (1.0 - lift / 70.0)), false, 0.45); /* its shadow */
+    vsp_blob(px, py + 3, 8.5 - lift / 16.0, 0, 0, 0, (int) (125 * (1.0 - lift / 70.0)), false, vfx_flat(0.45)); /* its shadow */
     {
         double deg = vfl_style == VIMP_BLUNT ? s * 200.0 : s * 300.0, th;
         vulture_tile *ft = vulture_get_tile(vfl_tile);
@@ -5675,9 +5834,17 @@ vfl_draw_arc(Uint32 now, Uint8 r, Uint8 g, Uint8 b)
         }
         /* turned about its middle (the blit turns about its feet) */
         th = deg * 3.14159265358979 / 180.0;
+        { /* s244: in the air it catches the light too - the lights of the square under it */
+            int q = (int) floor(s + 0.5) - 1;
+
+            q = q < 0 ? 0 : q >= (int) n ? (int) n - 1 : q;
+            if (isok(vfl_pts[q].x, vfl_pts[q].y) && cansee(vfl_pts[q].x, vfl_pts[q].y))
+                vrim_j = vfl_pts[q].x, vrim_i = vfl_pts[q].y, vrim_deep = 2;
+        }
         vtw_put_tile_x(px - (int) floor(0.5 * hh * sin(th) + 0.5),
                        py - (int) lift - (int) floor(0.5 * hh * (1.0 - cos(th)) + 0.5), vfl_tile, 0, 1.0, 1.0, deg,
                        false, 255);
+        vrim_j = vrim_i = -1, vrim_deep = 3;
     }
 }
 
@@ -7084,6 +7251,8 @@ vbr_turn(SDL_Surface *img, SDL_Surface *nm, int dx, int dy, double cx, double cy
     int px = dx + (int) floor(mx + 0.5), py = dy + (int) floor(my + 0.5);
 
     vtx_blit(img, px, py, 1.0, 1.0, th * 57.29578, false, 255);
+    if (vrim_j >= 0) /* s244: a boulder rolling in - lit on its edge toward the light as it turns */
+        vrim_lay(img, px, py, 1.0, 1.0, th * 57.29578, vrim_j, vrim_i, 3);
     if (nm && vulture_normal_capture && vulture_gpumap_on) /* s204: its own relief, turned with it */
         vulture_gpumap_normal_ex(nm, px, py, 1.0, 1.0, th * 57.29578, 255);
 }
@@ -7130,6 +7299,7 @@ vbr_draw(int j, int i, int x, int y, int tile_id)
     if (fabs(mx) < 1.0)
         mx = 0.35 * fabs(r->oy);
     th = mx * e / (rad > 4.0 ? rad : 4.0);
+    vrim_j = cansee(j, i) ? j : -1, vrim_i = i; /* s244 */
     if (sp) {
         vdr_img(sp->shadow, NULL, bx, by, 255); /* the shadow slides; the rock rolls */
         vbr_turn(sp->rock, sp->nrock, bx, by, sp->cx, sp->cy, th);
@@ -7137,6 +7307,7 @@ vbr_draw(int j, int i, int x, int y, int tile_id)
         vbr_turn(tile->graphic, vulture_get_tile_normal(tile_id, false), bx, by, tile->graphic->w / 2.0,
                  tile->graphic->h / 2.0, th);
     }
+    vrim_j = vrim_i = -1;
     return true;
 }
 
@@ -7717,7 +7888,7 @@ vlive_furniture(mapdata *md, double t)
 
                     vsp_blob(px, py, 1.6, 175, 215, 255, (int) (230 * (1.0 - u)), true);
                 }
-                vsp_blob(sx, sy - 16, 22, 120, 170, 255, (int) (18 + 14 * sin(t * 3.0 + ph)), true, 0.35);
+                vsp_blob(sx, sy - 16, 22, 120, 170, 255, (int) (18 + 14 * sin(t * 3.0 + ph)), true, vfx_flat(0.35));
             } else if (f == V_MISC_SINK) { /* the tap drips */
                 double u = fmod(t / 1.7 + ph, 1.0);
 
@@ -8133,6 +8304,8 @@ vlid_draw(int j, int i, int x, int y, int tile_id)
     c = vlid_fit[vlid_cur.kind].c;
     ix = x + t->xmod, iy = y + t->ymod;
     vdr_img(a->body, a->nbody, ix, iy, 255);
+    if (isok(j, i) && cansee(j, i)) /* s244: the box's edges toward the lights catch them */
+        vrim_lay(a->body, ix, iy, 1.0, 1.0, 0.0, j, i, 2);
     /* the hinge (the top face's back edge) and its depth to the front */
     ax = c[4] - c[6], ay = c[5] - c[7]; /* back-left to back-right */
     fx = c[0] - c[6], fy = c[1] - c[7]; /* back-left to front-left */
@@ -9437,6 +9610,14 @@ vcam_tilt_probe_tick(Uint32 now)
             vpp_probe_tilt = (float) at[n - 11];
             snprintf(nm, sizeof nm, "tilt_at_%02d", at[n - 11]);
             vcam_tilt_probe_shot(nm);
+            { /* s243: and without the depth blur - what it softens at this tilt */
+                int db = vulture_opts.depth_blur;
+
+                vulture_opts.depth_blur = 0;
+                snprintf(nm, sizeof nm, "tilt_at_%02d_nodof", at[n - 11]);
+                vcam_tilt_probe_shot(nm);
+                vulture_opts.depth_blur = db;
+            }
             vpp_probe_tilt = -1.0f;
             break;
         }
@@ -9590,6 +9771,74 @@ vspr_probe_tick(Uint32 now)
     vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "sprturn probe: %d deg (bucket %d)\n", tv[vspr_probe_n],
                       vspr_bucket());
     vspr_probe_n++;
+}
+
+/* probe: s244 - VULTURE_SELFTEST_FURN: furniture set round you (as the LIFE
+   probe sets it), then the room with what stands held turned -32, 0 and 32
+   degrees (at 0 also without the rims of light) */
+static Uint32 vfurn_probe_t = 0;
+static int vfurn_probe_n = 0;
+
+static void
+vfurn_probe_tick(Uint32 now)
+{
+    static const int fx[5] = { 2, 2, -2, -2, 0 }, fy[5] = { 0, 2, 2, 0, 2 };
+    static const schar ft[5] = { FOUNTAIN, ALTAR, SINK, GRAVE, THRONE };
+    static const int tv[3] = { -32, 0, 32 };
+    char p[700];
+    int n = vfurn_probe_n, k;
+
+    if (now - vfurn_probe_t < (n ? 400u : 2500u))
+        return;
+    vfurn_probe_t = SDL_GetTicks();
+    vfurn_probe_n++;
+    if (n == 0) {
+        for (k = 0; k < 5; k++) { /* the nearest free room floor 2-3 squares off */
+            int x, y, bx = 0, by = 0, bd = 99;
+
+            for (y = u.uy - 3; y <= u.uy + 3; y++)
+                for (x = u.ux - 3; x <= u.ux + 3; x++) {
+                    int d = distmin(u.ux, u.uy, x, y) * 10 + abs(x - u.ux - fx[k]) + abs(y - u.uy - fy[k]);
+
+                    if (isok(x, y) && distmin(u.ux, u.uy, x, y) >= 2 && levl[x][y].typ == ROOM && !m_at(x, y)
+                        && !OBJ_AT(x, y) && d < bd)
+                        bd = d, bx = x, by = y;
+                }
+            if (!bx)
+                continue;
+            levl[bx][by].typ = ft[k];
+            if (ft[k] == ALTAR)
+                levl[bx][by].altarmask = AM_NEUTRAL;
+            newsym(bx, by);
+            vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "furn probe: furniture %d at %d,%d\n", (int) ft[k], bx, by);
+        }
+        flush_screen(1); /* the map shows them (it lags the core until a flush) */
+        return;
+    }
+    if (n - 1 < 3) {
+        vspr_freeze = true;
+        vspr_turn = tv[n - 1], vspr_lag = vcam_total - tv[n - 1];
+        vhv_clear();
+        levwin->set_view(u.ux, u.uy);
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(p, sizeof p, "%s" "\\" "furn_%+03d.bmp", getenv("VULTURE_SELFTEST"), tv[n - 1]);
+        vulture_save_frame_bmp(p);
+        if (tv[n - 1] == 0) {
+            vrim_off = true;
+            levwin->force_redraw();
+            ROOTWIN->draw_windows();
+            snprintf(p, sizeof p, "%s" "\\" "furn_norim.bmp", getenv("VULTURE_SELFTEST"));
+            vulture_save_frame_bmp(p);
+            vrim_off = false;
+        }
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "furn probe: %d deg (bucket %d)\n", tv[n - 1], vspr_bucket());
+        return;
+    }
+    vspr_freeze = false;
+    vspr_lag = vcam_total, vspr_turn = 0.0;
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "furn probe: done\n");
+    vfurn_probe_t = 0;
 }
 
 /* probe: s211 - VULTURE_SELFTEST_TORCH: the room you start in, twice, a
@@ -12375,6 +12624,8 @@ vulture_idle_bob(bool at_map)
         vcam_pan_probe_tick(now);
     if (vspr_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s238 */
         vspr_probe_tick(now);
+    if (vfurn_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s244 */
+        vfurn_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -15670,6 +15921,8 @@ vselftest(void)
             vcam_pan_probe_t = SDL_GetTicks(), vcam_pan_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_SPRTURN")) /* probe: s238 sprites turned */
             vspr_probe_t = SDL_GetTicks(), vspr_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_FURN")) /* probe: s244 furniture turned and lit */
+            vfurn_probe_t = SDL_GetTicks(), vfurn_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -21797,7 +22050,7 @@ levelwin::draw()
                         if (vwall_hole_on && furn != V_TILE_NONE && IS_DOOR(levl[j][i].typ))
                             /* s210: a door in front of you, see-through round you */
                             vhole_put(x, y, v_rot_door(furn), 0, (float) (y - vwall_hy) / 22.0f);
-                        else
+                        else if (vcut_now < 255 || !vfurn_put(x, y, j, i, furn)) /* s244: what stands, turned and lit */
                             vulture_put_tile(x, y, v_rot_door(furn));
                         if (dt && dt->graphic)
                             SDL_SetSurfaceAlphaMod(dt->graphic, 255);
