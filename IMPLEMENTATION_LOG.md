@@ -5622,6 +5622,44 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   asked 1.10 s measured 1.16, 1.26 / 1.28, 1.76 / 1.92; early echoes 10-12
   dB under the dry, the tail -2 dB (a room) to +2 dB (a hall).
 
+### 257. Polish: the first-person view's doors and floors, dry interface sounds, a clean F11, the turn
+
+- The user: "Continue polishing everything we've added before adding more".
+- Interface sounds are dry: s256 put every effect in the room, so a menu
+  click in a cavern rang for two seconds.  vulture_sfx keeps the ui_* and
+  mk_* (order marks) families, the toasts' chime, the location card, the aim
+  prompts, the spotted / alert stingers, rest start / done and the level-up
+  jingle out of the room (vsnd_dry).
+- The camera's trail and a drag's residual are turned with the quarter turn
+  (vcam_requarter): they are offsets laid out from the old side, and were
+  read from the new one when a right-drag turn crossed 45 degrees (or
+  PageUp / PageDown without the camera) - the picture jumped up to a square
+  mid-glide.  Probe VULTURE_SELFTEST_REQUARTER: the floor under the middle
+  of the screen moves 0.000 squares across 45, as it does without crossing.
+- F11's photo is the map alone again: everything drawn over the map since
+  s86 (the hotbar, buttons, cards, toasts, the monster list, the time
+  label, the first-person view, the path, threat rings, the aim line) came
+  out in it.  Probe VULTURE_SELFTEST_PHOTO.
+- The first-person view (s253):
+  - Open doors stand: the arch (the closed door's art sheared flat, the
+    leaf's wooden part - found by colour, the planks' seams bridged - made
+    clear) is drawn over what its opening shows, and hides what stands
+    behind its stone; the leaf is swung back against the jamb on your right
+    (the arch's slight side, so it shows), hinged at the arch.  Broken
+    doors and doorless doorways stay bare openings, as their art has no
+    arch.
+  - A door's stone round its arch is its walls' own (it was always brick).
+  - The walls' foot lost a dark dotted rail: the art's outline and ragged
+    sheared edge at its foot and head are cut and the stone just in is
+    mirrored over them.
+  - What lies flat on a square is laid on its floor: the way down (stairs,
+    ladder), a broken door's planks, an open drawbridge, a trap, an
+    engraving - the map showed them and the view did not (the way down was
+    invisible in it).  Trees and iron bars stand, like the furniture.
+  - Probe VULTURE_SELFTEST_FPV adds a door ahead shut / open / open seen
+    from aside / broken / none (the same door, its state set) and the way
+    down with a bear trap before it; a render costs ~2.7 ms (median of 82).
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

@@ -2627,6 +2627,26 @@ static bool vcam_rdrag = false; /* the right button is turning the camera */
 static int vcam_racc = 0;       /* how far it has dragged (px) before it turns */
 static bool vcam_loaded = false, vcam_dirty = false; /* s242: camera.txt read; a change not kept yet */
 
+/* s257: the quarter turn has just changed by step (+1 or -1): the camera's
+   trail and the drag's residual are offsets laid out from the old side, so
+   they are turned with it - the same spot of floor stays in the middle (they
+   were read from the new side: crossing 45 degrees mid-glide jumped up to a
+   square) */
+static void
+vcam_requarter(int step)
+{
+    double *o[2][2] = { { &vcam_ex, &vcam_ey }, { &vpan_px, &vpan_py } };
+    int k;
+
+    for (k = 0; k < 2; k++) {
+        double a = (*o[k][0] / V_MAP_XMOD + *o[k][1] / V_MAP_YMOD) / 2.0;
+        double b = (*o[k][1] / V_MAP_YMOD - *o[k][0] / V_MAP_XMOD) / 2.0;
+        double na = step > 0 ? b : -b, nb = step > 0 ? -a : a; /* view offset = v_rot(map offset, 4 - rot) */
+
+        *o[k][0] = V_MAP_XMOD * (na - nb), *o[k][1] = V_MAP_YMOD * (na + nb);
+    }
+}
+
 static void
 vcam_turn(double deg)
 {
@@ -2636,10 +2656,12 @@ vcam_turn(double deg)
     while (vulture_view_yaw > 45.0) {
         vulture_view_yaw -= 90.0;
         vulture_view_rot = (vulture_view_rot + 1) & 3;
+        vcam_requarter(1);
     }
     while (vulture_view_yaw <= -45.0) {
         vulture_view_yaw += 90.0;
         vulture_view_rot = (vulture_view_rot + 3) & 3;
+        vcam_requarter(-1);
     }
 }
 
@@ -4443,6 +4465,8 @@ vw_draw(int cx, int cy, int vx, int vy, int x0, int y0, int w, int h)
 #include <direct.h>
 #include <time.h>
 
+static bool vw_photo_clean = false; /* s257: drawing F11's photo - no interface over the map */
+
 static void
 vw_photo(levelwin *lw)
 {
@@ -4463,7 +4487,9 @@ vw_photo(levelwin *lw)
              tmv->tm_year + 1900, tmv->tm_mon + 1, tmv->tm_mday, tmv->tm_hour,
              tmv->tm_min, tmv->tm_sec);
     lw->force_redraw();
+    vw_photo_clean = true; /* s257: nor the panels drawn over it since (hotbar, buttons, cards, the view...) */
     lw->draw(); /* the map alone - the UI windows are drawn afterwards */
+    vw_photo_clean = false;
     r.x = lw->abs_x, r.y = lw->abs_y, r.w = lw->w, r.h = lw->h;
     shot = SDL_CreateRGBSurfaceWithFormat(0, r.w, r.h, 32, SDL_PIXELFORMAT_ARGB8888);
     if (shot) {
@@ -13514,6 +13540,79 @@ vacp_probe_tick(Uint32 now)
     }
 }
 
+/* probe: s257 - VULTURE_SELFTEST_PHOTO: F11's photo taken (it lands in the probe
+   profile's Pictures), and the frame as it is, to set beside it */
+static Uint32 vph_probe_t = 0;
+
+static void
+vph_probe_tick(Uint32 now)
+{
+    char p[700];
+
+    if (now - vph_probe_t < 3000u)
+        return;
+    vph_probe_t = 0;
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    snprintf(p, sizeof p, "%s" "\\" "photo_frame.bmp", getenv("VULTURE_SELFTEST"));
+    vulture_save_frame_bmp(p);
+    vw_photo(levwin);
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "photo probe: taken\n");
+}
+
+/* probe: s257 - VULTURE_SELFTEST_REQUARTER: with a drag's residual left, the floor under
+   the middle of the screen as the turn crosses 45 degrees (rot changes), and as it turns
+   as far without crossing: the two should move alike (they jumped by the residual) */
+static Uint32 vrq_probe_t = 0;
+
+static void
+vrq_centre(double *mx, double *my)
+{
+    float uu, vv;
+    double px, py, a, b, t2;
+    int r;
+
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    vulture_persp_unfloor((float) (levwin->w / 2), (float) (levwin->h / 2), &uu, &vv);
+    px = uu - (levwin->w / 2 + vpan_px + floor(vcam_ex + 0.5));
+    py = vv - (levwin->h / 2 + vpan_py + floor(vcam_ey + 0.5));
+    a = (px / V_MAP_XMOD + py / V_MAP_YMOD) / 2.0, b = (py / V_MAP_YMOD - px / V_MAP_XMOD) / 2.0;
+    for (r = vulture_view_rot & 3; r > 0; r--) /* view offset -> map offset */
+        t2 = a, a = -b, b = t2;
+    *mx = a, *my = b;
+}
+
+static void
+vrq_probe_tick(Uint32 now)
+{
+    static const double from[2] = { 44.0, 39.0 };
+    static const char *const nm[2] = { "crossing 45", "not crossing" };
+    double ax, ay, bx, by;
+    int k;
+
+    if (now - vrq_probe_t < 2500u)
+        return;
+    vrq_probe_t = 0;
+    for (k = 0; k < 2; k++) {
+        vcam_set_turn(from[k]);
+        levwin->set_view(u.ux, u.uy);
+        vcam_ex = vcam_ey = 0.0;
+        vpan_px = 0.42 * V_MAP_XMOD, vpan_py = -0.35 * V_MAP_YMOD; /* a drag's residual */
+        vrq_centre(&ax, &ay);
+        vcam_turn(2.0);
+        vrq_centre(&bx, &by);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__,
+                          "requarter probe: %s: %.1f -> %.1f deg (rot %d), the middle's floor moved %.3f squares "
+                          "(%.3f,%.3f -> %.3f,%.3f), residual now %.1f,%.1f px\n",
+                          nm[k], from[k], from[k] + 2.0, vulture_view_rot, sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)),
+                          ax, ay, bx, by, vpan_px, vpan_py);
+    }
+    vcam_set_turn(0.0);
+    levwin->set_view(u.ux, u.uy);
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "requarter probe: done\n");
+}
+
 static void vgs_probe(int stage, const char *dir); /* s145 probe */
 static void vcontrols_page(void); /* s175 */
 static void vkeys_probe(const char *dir); /* s195 probe */
@@ -13891,6 +13990,10 @@ vulture_idle_bob(bool at_map)
         vcg_probe_tick(now);
     if (vacp_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s256 */
         vacp_probe_tick(now);
+    if (vph_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s257 */
+        vph_probe_tick(now);
+    if (vrq_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s257 */
+        vrq_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -17461,6 +17564,10 @@ vselftest(void)
             vcg_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_ACOUSTIC")) /* probe: s256 the acoustics of three places */
             vacp_probe_t = SDL_GetTicks();
+        if (getenv("VULTURE_SELFTEST_PHOTO")) /* probe: s257 F11's photo, the map alone */
+            vph_probe_t = SDL_GetTicks();
+        if (getenv("VULTURE_SELFTEST_REQUARTER")) /* probe: s257 a drag's residual across a quarter turn */
+            vrq_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -23426,7 +23533,15 @@ static Uint32 vfp_last = 0;
 static SDL_Surface *vfp_surf = NULL;
 static SDL_Rect vfp_rect = { 0, 0, 0, 0 };
 static float vfp_zb[VFP_W];
-static signed char vfp_cell[ROWNO][COLNO];  /* 0 open, 1 a wall, 2 the unknown, 3 a closed door */
+static float vfp_fz[VFP_W];  /* s257: an open door's arch in this column: how far (1e9: none) */
+static short vfp_foy[VFP_W]; /* s257: and the row its opening starts at (VFP_H: the arch's stone all down) */
+static signed char vfp_cell[ROWNO][COLNO];  /* 0 open, 1 a wall, 2 the unknown, 3 a closed door, 4 an open door */
+#define VFP_OPEN(c) ((c) == 0 || (c) == 4)  /* s257: an open door's square is walked through */
+struct vfp_dec_t {                          /* s257: what lies flat on a square, laid on its floor */
+    SDL_Surface *s[2];                      /* the flat furniture's art, the trap's (or an engraving's) */
+    short xm[2], ym[2];                     /* their art's offsets from the square's middle */
+};
+static vfp_dec_t vfp_dec[ROWNO][COLNO];
 static SDL_Surface *vfp_fs[ROWNO][COLNO][4]; /* an open square's floor art at 1, 1/2, 1/4, 1/8, or NULL */
 static std::map<int, SDL_Surface *> vfp_mips; /* (tile, size) -> a floor's art halved, kept */
 static std::vector<SDL_Surface *> vfp_fmip;   /* by tile x 4: the same, found at once (NULL: not yet) */
@@ -23434,7 +23549,11 @@ static float vfp_lt[ROWNO][COLNO][3];       /* the light it is lit by (1: a lit 
 static short vfp_wst[ROWNO][COLNO][4];      /* the style a wall shows toward each side (-2: not yet) */
 static std::map<int, SDL_Surface *> vfp_art; /* tile -> its art as ARGB */
 static SDL_Surface *vfp_wtex[V_WALL_STYLE_MAX]; /* the wall styles' south faces, sheared flat */
-static SDL_Surface *vfp_dtex = NULL;            /* a closed door, sheared flat */
+static SDL_Surface *vfp_dsrc = NULL;             /* s257: the closed door's art sheared flat, its clear px kept */
+static std::vector<short> vfp_dopen;             /* s257: by its column, the row the door's leaf starts at (-1: none) */
+static int vfp_lx0 = 0, vfp_lx1 = -1;            /* s257: the leaf's columns */
+static SDL_Surface *vfp_dtex[V_WALL_STYLE_MAX];  /* a closed door, in each wall style's stone */
+static SDL_Surface *vfp_ftex[V_WALL_STYLE_MAX];  /* s257: an open door's arch (its opening clear), in each */
 static SDL_Surface *vfp_rtex = NULL;            /* the rock: a dark grain */
 
 static std::string
@@ -23692,46 +23811,116 @@ vfp_wall_tex(int style)
     if (!(src = vfp_art_at(walls_full[style].south, &s, &owned)))
         return NULL;
     if ((t = SDL_CreateRGBSurfaceWithFormat(0, 56 * s, 77 * s, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
-        for (y = 0; y < 77 * s; y++)
-            for (x = 0; x < 56 * s; x++) {
-                int sx = s + x, sy = y + (22 * x + 27) / 55, k;
-                Uint32 p = vfp_px(src, sx, sy);
+        for (x = 0; x < 56 * s; x++) {
+            int sx = s + x, sh = (22 * x + 27) / 55, yt = 0, yb = 77 * s - 1;
 
+            /* s257: the face's first and last whole px down this column: past them the art's
+               outline and its ragged edge (a dark dotted rail along every wall's foot in the
+               view) - the stone just in, mirrored over them */
+            while (yt < 38 * s && (vfp_px(src, sx, yt + sh) >> 24) < 250)
+                yt++;
+            while (yb > 38 * s && (vfp_px(src, sx, yb + sh) >> 24) < 250)
+                yb--;
+            yt += s, yb -= 2 * s + 1; /* the outline and the light and dark px along it */
+            for (y = 0; y < 77 * s; y++) {
+                int ry = y < yt ? 2 * yt - y : y > yb ? 2 * yb - y : y, k;
+                Uint32 p;
+
+                ry = ry < 0 ? 0 : ry >= 77 * s ? 77 * s - 1 : ry;
+                p = vfp_px(src, sx, ry + sh);
                 for (k = 1; (p >> 24) < 128 && k < 4 * s; k++) /* its anti-aliased edge: the stone just in */
-                    p = vfp_px(src, sx, y < 38 * s ? sy + k : sy - k);
+                    p = vfp_px(src, sx, ry < 38 * s ? ry + sh + k : ry + sh - k);
                 ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] = p | 0xFF000000u;
             }
+        }
     if (owned)
         SDL_FreeSurface(src);
     vfp_wtex[style] = t;
     return t;
 }
 
-/* a closed door sheared flat, the wall's stone round its arch (x2 from the HD art) */
+/* the closed door's art sheared flat (x2 from the HD art), what is clear round it kept
+   clear; s257: and where its leaf is - the wooden part inside the arch, found by its
+   colour column by column, the planks' dark seams bridged */
 static SDL_Surface *
-vfp_door_tex(void)
+vfp_door_src(void)
 {
-    SDL_Surface *src, *wt, *t;
+    SDL_Surface *src, *t;
     bool owned;
-    int x, y, s;
+    int x, y, s, l = -1, r = -1;
 
-    if (vfp_dtex)
-        return vfp_dtex;
-    if (!(wt = vfp_wall_tex(V_WALL_BRICK)) || !(src = vfp_art_at(V_MISC_VDOOR_WOOD_CLOSED, &s, &owned)))
+    if (vfp_dsrc)
+        return vfp_dsrc;
+    if (!(src = vfp_art_at(V_MISC_VDOOR_WOOD_CLOSED, &s, &owned)))
         return NULL;
-    if ((t = SDL_CreateRGBSurfaceWithFormat(0, src->w, 92 * s, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
+    if ((t = SDL_CreateRGBSurfaceWithFormat(0, src->w, 92 * s, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL) {
         for (y = 0; y < 92 * s; y++)
             for (x = 0; x < src->w; x++) {
                 int sy = y - s - (int) (0.393 * (x - 10 * s) + 0.5);
-                Uint32 p = sy >= 0 && sy < src->h ? vfp_px(src, x, sy) : 0;
 
-                if ((p >> 24) < 128)
-                    p = vfp_px(wt, x * wt->w / src->w, y * wt->h / (92 * s));
-                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] = p | 0xFF000000u;
+                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] =
+                    sy >= 0 && sy < src->h ? vfp_px(src, x, sy) : 0;
             }
+        vfp_dopen.assign((size_t) t->w, (short) -1);
+        for (x = 0; x < t->w; x++) {
+            int y0 = -1, n = 0;
+
+            for (y = 0; y < t->h; y++) {
+                Uint32 p = vfp_px(t, x, y);
+                int pr = (p >> 16) & 255, pg = (p >> 8) & 255, pb = p & 255;
+
+                if ((p >> 24) >= 128 && pr > pb + 18 && pr >= pg) /* wood: brown; the stone is grey */
+                    y0 = y0 < 0 ? y : y0, n++;
+            }
+            if (y0 >= 0 && n * 2 >= t->h - y0) {
+                vfp_dopen[x] = (short) y0;
+                l = l < 0 ? x : l, r = x;
+            }
+        }
+        for (x = l + 1; l >= 0 && x < r; x++) /* a seam's column: between its neighbours */
+            if (vfp_dopen[x] < 0) {
+                int a = x - 1, b = x + 1;
+
+                while (vfp_dopen[b] < 0)
+                    b++;
+                vfp_dopen[x] = (short) (vfp_dopen[a] + (vfp_dopen[b] - vfp_dopen[a]) / (b - a));
+            }
+        vfp_lx0 = l, vfp_lx1 = r;
+    }
     if (owned)
         SDL_FreeSurface(src);
-    vfp_dtex = t;
+    vfp_dsrc = t;
+    return t;
+}
+
+/* a closed door, the wall's stone round its arch (s257: the stone of the walls beside it -
+   it was always brick); open: its arch alone, the opening clear */
+static SDL_Surface *
+vfp_door_tex(int style, bool open)
+{
+    SDL_Surface **slot, *d, *wt, *t;
+    int x, y;
+
+    style = style < 0 || style >= V_WALL_STYLE_MAX ? V_WALL_BRICK : style;
+    slot = open ? &vfp_ftex[style] : &vfp_dtex[style];
+    if (*slot)
+        return *slot;
+    if (!(d = vfp_door_src()) || !(wt = vfp_wall_tex(style)))
+        return NULL;
+    if ((t = SDL_CreateRGBSurfaceWithFormat(0, d->w, d->h, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
+        for (y = 0; y < d->h; y++)
+            for (x = 0; x < d->w; x++) {
+                Uint32 p = vfp_px(d, x, y);
+
+                if (open && vfp_dopen[x] >= 0 && y >= vfp_dopen[x])
+                    p &= 0x00FFFFFFu; /* the way through */
+                else if ((p >> 24) < 128)
+                    p = vfp_px(wt, x * wt->w / d->w, y * wt->h / d->h) | 0xFF000000u;
+                else
+                    p |= 0xFF000000u;
+                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] = p;
+            }
+    *slot = t;
     return t;
 }
 
@@ -23802,6 +23991,7 @@ levelwin::draw_fpview(void)
     int x, y, c, pitch, rot, lev, lv;
     SDL_Surface *rt;
     std::vector<vfp_spr_t> spr;
+    Uint64 vfp_pc0 = 0; /* probe: s257 */
 
     if (!vfp_loaded)
         vfp_load();
@@ -23823,6 +24013,7 @@ levelwin::draw_fpview(void)
         vfp_drawn_key = key;
     }
     vfp_dirty = false, vfp_drawn = now;
+    vfp_pc0 = SDL_GetPerformanceCounter(); /* probe: s257 a render's cost */
     vfp_trim();
     rt = vfp_rock_tex();
 
@@ -23875,12 +24066,31 @@ levelwin::draw_fpview(void)
                 cl = 1;
             else if (furn == V_MISC_VDOOR_WOOD_CLOSED || furn == V_MISC_HDOOR_WOOD_CLOSED)
                 cl = 3;
+            else if (furn == V_MISC_VDOOR_WOOD_OPEN || furn == V_MISC_HDOOR_WOOD_OPEN)
+                cl = 4; /* s257: its arch stands, the leaf swung back */
             else if (back == V_TILE_NONE || back == V_MISC_UNMAPPED_AREA)
                 cl = 2;
             else
                 cl = 0;
             vfp_cell[y][x] = cl;
-            if (!cl) {
+            vfp_dec[y][x].s[0] = vfp_dec[y][x].s[1] = NULL;
+            if (VFP_OPEN(cl)) { /* s257: what lies flat on it - the way down, a broken door's planks, an
+                                   open drawbridge; a trap, an engraving - laid on its floor */
+                int dt[2], k3;
+
+                dt[0] = cl == 0 && (furn == V_MISC_STAIRS_DOWN || furn == V_MISC_LADDER_DOWN || furn == V_MISC_DOOR_WOOD_BROKEN
+                                    || furn == V_MISC_HODBRIDGE || furn == V_MISC_VODBRIDGE) ? furn : V_TILE_NONE;
+                dt[1] = map_data->get_glyph(MAP_TRAP, x, y);
+                for (k3 = 0; k3 < 2; k3++) {
+                    vulture_tile *dv;
+
+                    if (dt[k3] == V_TILE_NONE || dt[k3] < 0 || !(dv = vulture_get_tile(dt[k3])))
+                        continue;
+                    vfp_dec[y][x].s[k3] = vfp_argb(dt[k3], false);
+                    vfp_dec[y][x].xm[k3] = (short) dv->xmod, vfp_dec[y][x].ym[k3] = (short) dv->ymod;
+                }
+            }
+            if (VFP_OPEN(cl)) {
                 int ft = back >= V_TILE_FLOOR_COBBLESTONE && back <= V_TILE_FLOOR_DARK ? get_floor_tile(back, y, x) : back;
 
                 for (lv = 0; lv < 4; lv++)
@@ -23906,7 +24116,7 @@ levelwin::draw_fpview(void)
         for (;;) {
             int cx = (int) floorf((float) vfp_x - back * dx), cy = (int) floorf((float) vfp_y - back * dy);
 
-            if (back <= 0.0f || (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && !vfp_cell[cy][cx]))
+            if (back <= 0.0f || (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && VFP_OPEN(vfp_cell[cy][cx])))
                 break;
             back -= 0.1f;
         }
@@ -23956,7 +24166,7 @@ levelwin::draw_fpview(void)
             int cx = (int) (fx + 64.0f) - 64, cy = (int) (fy + 64.0f) - 64;
             Uint32 out = 0xFF000000u;
 
-            if (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && !vfp_cell[cy][cx]) {
+            if (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && VFP_OPEN(vfp_cell[cy][cx])) {
                 float a = fx - cx - 0.5f, b = fy - cy - 0.5f;
                 const float *lt = vfp_lt[cy][cx];
                 Uint32 q = 0;
@@ -23973,6 +24183,34 @@ levelwin::draw_fpview(void)
                     float vv = fs->h * 0.5f + (la * a + lb * b) * (fs->h * 0.5f);
 
                     q = smooth ? vfp_bilerp(fs, uu, vv) : vfp_px(fs, (int) uu, (int) vv);
+                    if (vfp_dec[cy][cx].s[0] || vfp_dec[cy][cx].s[1]) { /* s257: what lies flat on it */
+                        const vfp_dec_t &dc = vfp_dec[cy][cx];
+                        float su = (ka * a + kb * b) * V_MAP_XMOD, sv = (la * a + lb * b) * V_MAP_YMOD;
+                        int k3;
+
+                        for (k3 = 0; k3 < 2; k3++) {
+                            float ax, ay;
+                            Uint32 dp;
+
+                            if (!dc.s[k3])
+                                continue;
+                            ax = su - dc.xm[k3], ay = sv - dc.ym[k3];
+                            if (ax < 0.0f || ay < 0.0f || ax >= dc.s[k3]->w || ay >= dc.s[k3]->h)
+                                continue;
+                            dp = vfp_px(dc.s[k3], (int) ax, (int) ay);
+                            if ((dp >> 24) < 128)
+                                continue;
+                            if (smooth) { /* near: blended where its four nearest are all of it */
+                                int bx = (int) floorf(ax - 0.5f), by = (int) floorf(ay - 0.5f);
+
+                                if ((vfp_px(dc.s[k3], bx, by) >> 24) >= 128 && (vfp_px(dc.s[k3], bx + 1, by) >> 24) >= 128
+                                    && (vfp_px(dc.s[k3], bx, by + 1) >> 24) >= 128
+                                    && (vfp_px(dc.s[k3], bx + 1, by + 1) >> 24) >= 128)
+                                    dp = vfp_bilerp(dc.s[k3], ax, ay);
+                            }
+                            q = dp;
+                        }
+                    }
                 } else if (!fl && rt)
                     q = vfp_px(rt, (int) ((a + 0.5f) * 64.0f), (int) ((b + 0.5f) * 64.0f));
                 if (q)
@@ -23982,50 +24220,12 @@ levelwin::draw_fpview(void)
         }
     }
 
-    /* walls, a column at a time */
-    for (c = 0; c < W; c++) {
-        float k = 2.0f * (c + 0.5f) / W - 1.0f, rdx = dx + plx * k, rdy = dy + ply * k;
-        int mx = (int) floorf(ex), my = (int) floorf(ey), pmx = mx, pmy = my, stx, sty, side = 0, hit = 0, n;
-        float ddx = fabsf(rdx) < 1e-6f ? 1e6f : fabsf(1.0f / rdx), ddy = fabsf(rdy) < 1e-6f ? 1e6f : fabsf(1.0f / rdy);
-        float sdx, sdy, perp, wx, top, bot, tuf;
-        SDL_Surface *tx;
-        const float *lt;
-        int fog, y0, y1, l0, l1, l2;
-
-        stx = rdx < 0 ? -1 : 1, sty = rdy < 0 ? -1 : 1;
-        sdx = (rdx < 0 ? ex - mx : mx + 1.0f - ex) * ddx;
-        sdy = (rdy < 0 ? ey - my : my + 1.0f - ey) * ddy;
-        for (n = 0; n < 64; n++) {
-            pmx = mx, pmy = my;
-            if (sdx < sdy)
-                sdx += ddx, mx += stx, side = 0;
-            else
-                sdy += ddy, my += sty, side = 1;
-            if (mx < 1 || mx >= COLNO || my < 0 || my >= ROWNO) {
-                hit = 2;
-                break;
-            }
-            if (vfp_cell[my][mx]) {
-                hit = vfp_cell[my][mx];
-                break;
-            }
-        }
-        vfp_zb[c] = 1e9f;
-        if (!hit)
-            continue;
-        perp = side == 0 ? sdx - ddx : sdy - ddy;
-        perp = perp < 0.05f ? 0.05f : perp;
-        vfp_zb[c] = perp;
-        if (perp >= VFP_FAR)
-            continue;
-        wx = side == 0 ? ey + perp * rdy : ex + perp * rdx;
-        wx -= floorf(wx);
-        if ((side == 0 && rdx < 0) || (side == 1 && rdy > 0)) /* read the face left to right */
-            wx = 1.0f - wx;
-        if (hit == 1 && mx >= 1 && mx < COLNO && my >= 0 && my < ROWNO) {
-            int sd = side == 0 ? (stx > 0 ? 0 : 2) : (sty > 0 ? 1 : 3); /* hit from its west, north, east, south */
-
-            if (vfp_wst[my][mx][sd] == -2) { /* the style the map gives it, seen from the square in front */
+    /* walls, a column at a time; s257: an open door's arch on top of what is seen through it */
+    {
+        /* the style a wall at (mx, my) shows toward side sd (0-3: hit from its west, north,
+           east, south), seen from (pmx, pmy) in front of it - kept (vfp_wst) */
+        auto wall_style = [&](int mx, int my, int sd, int pmx, int pmy) -> int {
+            if (vfp_wst[my][mx][sd] == -2) {
                 int fbg = map_data->get_glyph(MAP_BACK, pmx, pmy), bg0 = fbg, fx2 = pmx, fy2 = pmy, k2;
 
                 if (fbg != V_TILE_FLOOR_COBBLESTONE && fbg != V_MISC_FLOOR_NOT_VISIBLE)
@@ -24047,32 +24247,186 @@ levelwin::draw_fpview(void)
                     k2 = V_WALL_BRICK;
                 vfp_wst[my][mx][sd] = (short) k2;
             }
-            tx = vfp_wall_tex(vfp_wst[my][mx][sd]);
-        } else if (hit == 3)
-            tx = vfp_door_tex();
-        else
-            tx = rt;
-        if (!tx)
-            continue;
-        tuf = wx * tx->w;
-        top = hor - (VFP_WALLH - VFP_EYE) * focal / perp, bot = hor + VFP_EYE * focal / perp;
-        y0 = (int) ceilf(top - 0.5f), y1 = (int) ceilf(bot - 0.5f);
-        y0 = y0 < 0 ? 0 : y0, y1 = y1 > H ? H : y1;
-        lt = vfp_lt[pmy][pmx];
-        fog = vfp_fog(perp) * (side ? 210 : 256) / 256 * (hit == 2 ? 150 : 256) / 256; /* faces across, darker; rock dark */
-        l0 = (int) (lt[0] * fog), l1 = (int) (lt[1] * fog), l2 = (int) (lt[2] * fog);
-        if (bot - top > tx->h * 1.2f) /* magnified: blended */
-            for (y = y0; y < y1; y++) {
-                float tv = (y + 0.5f - top) / (bot - top) * tx->h;
+            return vfp_wst[my][mx][sd];
+        };
+        /* s257: a door's stone is its walls': the wall beside it, seen from the same side
+           (kept in the door square's own slot) */
+        auto door_style = [&](int mx, int my, int sd, int side, int pmx, int pmy) -> int {
+            if (vfp_wst[my][mx][sd] == -2) {
+                int k, st = V_WALL_BRICK;
 
-                pix[(size_t) y * pitch + c] = vfp_shade(vfp_bilerp(tx, tuf, tv), l0, l1, l2);
+                for (k = -1; k <= 1; k += 2) {
+                    int wx2 = side == 0 ? mx : mx + k, wy2 = side == 0 ? my + k : my;
+                    int fx2 = side == 0 ? pmx : wx2, fy2 = side == 0 ? wy2 : pmy;
+
+                    if (wx2 >= 1 && wx2 < COLNO && wy2 >= 0 && wy2 < ROWNO && vfp_cell[wy2][wx2] == 1 && fx2 >= 1
+                        && fx2 < COLNO && fy2 >= 0 && fy2 < ROWNO) {
+                        st = wall_style(wx2, wy2, sd, fx2, fy2);
+                        break;
+                    }
+                }
+                vfp_wst[my][mx][sd] = (short) st;
             }
-        else {
-            int tu = (int) tuf;
-            float tvs = tx->h / (bot - top), tv = (y0 + 0.5f - top) * tvs;
+            return vfp_wst[my][mx][sd];
+        };
 
-            for (y = y0; y < y1; y++, tv += tvs)
-                pix[(size_t) y * pitch + c] = vfp_shade(vfp_px(tx, tu, (int) tv), l0, l1, l2);
+        for (c = 0; c < W; c++) {
+            float k = 2.0f * (c + 0.5f) / W - 1.0f, rdx = dx + plx * k, rdy = dy + ply * k;
+            int mx = (int) floorf(ex), my = (int) floorf(ey), pmx = mx, pmy = my, stx, sty, side = 0, hit = 0, n;
+            float ddx = fabsf(rdx) < 1e-6f ? 1e6f : fabsf(1.0f / rdx), ddy = fabsf(rdy) < 1e-6f ? 1e6f : fabsf(1.0f / rdy);
+            float sdx, sdy, perp, wx, top, bot, tuf;
+            float fperp = -1.0f, fwx = 0.0f; /* s257: the open door's arch this column passes, if any */
+            int fmx = 0, fmy = 0, fpmx = 0, fpmy = 0, fside = 0, fsd = 0;
+            SDL_Surface *tx;
+            const float *lt;
+            int fog, y0, y1, l0, l1, l2;
+
+            stx = rdx < 0 ? -1 : 1, sty = rdy < 0 ? -1 : 1;
+            sdx = (rdx < 0 ? ex - mx : mx + 1.0f - ex) * ddx;
+            sdy = (rdy < 0 ? ey - my : my + 1.0f - ey) * ddy;
+            for (n = 0; n < 64; n++) {
+                pmx = mx, pmy = my;
+                if (sdx < sdy)
+                    sdx += ddx, mx += stx, side = 0;
+                else
+                    sdy += ddy, my += sty, side = 1;
+                if (mx < 1 || mx >= COLNO || my < 0 || my >= ROWNO) {
+                    hit = 2;
+                    break;
+                }
+                if (vfp_cell[my][mx] == 4) { /* an open door: its arch here, and on through it */
+                    if (fperp < 0.0f) {
+                        fperp = side == 0 ? sdx - ddx : sdy - ddy;
+                        fwx = side == 0 ? ey + fperp * rdy : ex + fperp * rdx;
+                        fwx -= floorf(fwx);
+                        if ((side == 0 && rdx < 0) || (side == 1 && rdy > 0))
+                            fwx = 1.0f - fwx;
+                        fmx = mx, fmy = my, fpmx = pmx, fpmy = pmy, fside = side;
+                        fsd = side == 0 ? (stx > 0 ? 0 : 2) : (sty > 0 ? 1 : 3);
+                    }
+                    continue;
+                }
+                if (vfp_cell[my][mx]) {
+                    hit = vfp_cell[my][mx];
+                    break;
+                }
+            }
+            vfp_zb[c] = 1e9f, vfp_fz[c] = 1e9f, vfp_foy[c] = (short) H;
+            do { /* what the column ends at */
+                bool leaf = false;
+                float lperp = 0.0f;
+
+                if (!hit)
+                    break;
+                perp = side == 0 ? sdx - ddx : sdy - ddy;
+                perp = perp < 0.05f ? 0.05f : perp;
+                vfp_zb[c] = perp;
+                if (perp >= VFP_FAR)
+                    break;
+                wx = side == 0 ? ey + perp * rdy : ex + perp * rdx;
+                wx -= floorf(wx);
+                if ((side == 0 && rdx < 0) || (side == 1 && rdy > 0)) /* read the face left to right */
+                    wx = 1.0f - wx;
+                if (hit == 1 && mx >= 1 && mx < COLNO && my >= 0 && my < ROWNO) {
+                    int sd = side == 0 ? (stx > 0 ? 0 : 2) : (sty > 0 ? 1 : 3); /* hit from its west, north, east, south */
+
+                    tx = vfp_wall_tex(wall_style(mx, my, sd, pmx, pmy));
+                    /* s257: the jamb on your right inside an open door you look through (the
+                       side its arch is slight on, so it shows): the leaf swung back against
+                       it, hinged at the arch */
+                    if (fperp >= 0.0f && pmx == fmx && pmy == fmy && mx == fmx + (fside == 1 ? -sty : 0)
+                        && my == fmy + (fside == 0 ? stx : 0) && vfp_door_src() && vfp_lx1 > vfp_lx0) {
+                        float hx = ex + perp * rdx, hy = ey + perp * rdy;
+
+                        /* how deep into the doorway from the arch */
+                        lperp = fside == 0 ? (stx > 0 ? hx - fmx : fmx + 1.0f - hx) : (sty > 0 ? hy - fmy : fmy + 1.0f - hy);
+                        leaf = true;
+                    }
+                } else if (hit == 3) {
+                    int sd = side == 0 ? (stx > 0 ? 0 : 2) : (sty > 0 ? 1 : 3);
+
+                    tx = vfp_door_tex(door_style(mx, my, sd, side, pmx, pmy), false);
+                } else
+                    tx = rt;
+                if (!tx)
+                    break;
+                tuf = wx * tx->w;
+                top = hor - (VFP_WALLH - VFP_EYE) * focal / perp, bot = hor + VFP_EYE * focal / perp;
+                y0 = (int) ceilf(top - 0.5f), y1 = (int) ceilf(bot - 0.5f);
+                y0 = y0 < 0 ? 0 : y0, y1 = y1 > H ? H : y1;
+                lt = vfp_lt[pmy][pmx];
+                fog = vfp_fog(perp) * (side ? 210 : 256) / 256 * (hit == 2 ? 150 : 256) / 256; /* faces across, darker; rock dark */
+                l0 = (int) (lt[0] * fog), l1 = (int) (lt[1] * fog), l2 = (int) (lt[2] * fog);
+                if (bot - top > tx->h * 1.2f) /* magnified: blended */
+                    for (y = y0; y < y1; y++) {
+                        float tv = (y + 0.5f - top) / (bot - top) * tx->h;
+
+                        pix[(size_t) y * pitch + c] = vfp_shade(vfp_bilerp(tx, tuf, tv), l0, l1, l2);
+                    }
+                else {
+                    int tu = (int) tuf;
+                    float tvs = tx->h / (bot - top), tv = (y0 + 0.5f - top) * tvs;
+
+                    for (y = y0; y < y1; y++, tv += tvs)
+                        pix[(size_t) y * pitch + c] = vfp_shade(vfp_px(tx, tu, (int) tv), l0, l1, l2);
+                }
+                if (leaf) { /* s257: the leaf over the jamb, as wide as the opening it shut */
+                    SDL_Surface *d = vfp_door_src();
+                    float lw = (float) (vfp_lx1 - vfp_lx0 + 1) / d->w;
+
+                    if (lperp >= 0.0f && lperp < lw) {
+                        int tu = vfp_lx0 + (int) (lperp / lw * (vfp_lx1 - vfp_lx0 + 1));
+
+                        tu = tu > vfp_lx1 ? vfp_lx1 : tu;
+                        for (y = y0; y < y1; y++) {
+                            float tv = (y + 0.5f - top) / (bot - top) * d->h;
+                            Uint32 p = vfp_px(d, tu, (int) tv);
+
+                            if (vfp_dopen[tu] >= 0 && (int) tv >= vfp_dopen[tu] && (p >> 24) >= 128)
+                                pix[(size_t) y * pitch + c] = vfp_shade(p, l0 * 7 / 8, l1 * 7 / 8, l2 * 7 / 8);
+                        }
+                    }
+                }
+            } while (0);
+
+            if (fperp >= 0.0f && fperp < VFP_FAR) { /* s257: the arch, over what its opening shows */
+                SDL_Surface *ft;
+                float ftop, fbot, fp = fperp < 0.05f ? 0.05f : fperp, ftu;
+                int fy0, fy1, ftx, f0, f1, f2, ffog;
+                bool mag;
+
+                ft = vfp_door_tex(door_style(fmx, fmy, fsd, fside, fpmx, fpmy), true);
+                if (!ft)
+                    continue;
+                ftop = hor - (VFP_WALLH - VFP_EYE) * focal / fp, fbot = hor + VFP_EYE * focal / fp;
+                fy0 = (int) ceilf(ftop - 0.5f), fy1 = (int) ceilf(fbot - 0.5f);
+                fy0 = fy0 < 0 ? 0 : fy0, fy1 = fy1 > H ? H : fy1;
+                ftu = fwx * ft->w;
+                ftx = (int) ftu;
+                ftx = ftx < 0 ? 0 : ftx >= ft->w ? ft->w - 1 : ftx;
+                lt = vfp_lt[fpmy][fpmx];
+                ffog = vfp_fog(fp) * (fside ? 210 : 256) / 256;
+                f0 = (int) (lt[0] * ffog), f1 = (int) (lt[1] * ffog), f2 = (int) (lt[2] * ffog);
+                mag = fbot - ftop > ft->h * 1.2f;
+                for (y = fy0; y < fy1; y++) {
+                    float tv = (y + 0.5f - ftop) / (fbot - ftop) * ft->h;
+                    Uint32 p = vfp_px(ft, ftx, (int) tv);
+
+                    if ((p >> 24) < 128)
+                        continue; /* the way through */
+                    if (mag) { /* blended where its four nearest are all the stone */
+                        int bx = (int) floorf(ftu - 0.5f), by = (int) floorf(tv - 0.5f);
+
+                        if ((vfp_px(ft, bx, by) >> 24) >= 128 && (vfp_px(ft, bx + 1, by) >> 24) >= 128
+                            && (vfp_px(ft, bx, by + 1) >> 24) >= 128 && (vfp_px(ft, bx + 1, by + 1) >> 24) >= 128)
+                            p = vfp_bilerp(ft, ftu, tv);
+                    }
+                    pix[(size_t) y * pitch + c] = vfp_shade(p, f0, f1, f2);
+                }
+                vfp_fz[c] = fp;
+                if (vfp_dopen[ftx] >= 0)
+                    vfp_foy[c] = (short) (ceilf(ftop + vfp_dopen[ftx] * (fbot - ftop) / ft->h - 0.5f));
+            }
         }
     }
 
@@ -24081,13 +24435,13 @@ levelwin::draw_fpview(void)
         for (x = (int) ex - 14; x <= (int) ex + 14; x++) {
             int what[3], q;
 
-            if (x < 1 || x >= COLNO || y < 0 || y >= ROWNO || vfp_cell[y][x] || u_at(x, y)) /* yours: at your feet */
+            if (x < 1 || x >= COLNO || y < 0 || y >= ROWNO || !VFP_OPEN(vfp_cell[y][x]) || u_at(x, y)) /* yours: at your feet */
                 continue;
             what[0] = map_data->get_glyph(MAP_FURNITURE, x, y);
             what[1] = map_data->get_glyph(MAP_OBJ, x, y);
             what[2] = map_data->get_glyph(MAP_MON, x, y);
-            if (what[0] != V_TILE_NONE && !vfurn_stands(what[0]))
-                what[0] = V_TILE_NONE;
+            if (what[0] != V_TILE_NONE && !vfurn_stands(what[0]) && what[0] != V_MISC_TREE && what[0] != V_MISC_BARS)
+                what[0] = V_TILE_NONE; /* s257: a tree and iron bars stand too */
             for (q = 0; q < 3; q++) {
                 vfp_spr_t s;
                 float rx = x + 0.5f - ex, ry = y + 0.5f - ey;
@@ -24135,7 +24489,7 @@ levelwin::draw_fpview(void)
                 int ay = (int) ((y + 0.5f - top) / sc);
                 Uint32 p;
 
-                if (ay < 0 || ay >= art->h)
+                if (ay < 0 || ay >= art->h || (s.depth > vfp_fz[c] && y < vfp_foy[c])) /* s257: behind an arch's stone */
                     continue;
                 p = ((const Uint32 *) ((const Uint8 *) art->pixels + (size_t) ay * art->pitch))[ax];
                 if ((p >> 24) > 128)
@@ -24158,6 +24512,9 @@ levelwin::draw_fpview(void)
             }
     }
     SDL_UnlockSurface(vfp_surf);
+    if (vfp_probe_t) /* probe: s257 */
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv render: %u us\n",
+                          (unsigned) ((SDL_GetPerformanceCounter() - vfp_pc0) * 1000000 / SDL_GetPerformanceFrequency()));
 
 shown:
     /* the panel: under the time label, framed */
@@ -24244,6 +24601,108 @@ vfp_probe_tick(Uint32 now)
         vfp_probe_shot(tag);
         vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: at %d,%d looking back\n", u.ux, u.uy);
         return;
+    }
+    { /* s257: a door two squares ahead - shut, open (and from aside), broken, none: the same
+         door, its state set */
+        static const int st[5] = { D_CLOSED, D_ISOPEN, D_ISOPEN, D_BROKEN, D_NODOOR };
+        static const char *const sn[5] = { "closed", "open", "open_aside", "broken", "none" };
+        static int ddx = 0, ddy = 0, dfx = 0, dfy = 0;
+
+        if (n == 6) {
+            int x, y, k;
+
+            for (y = 1; y < ROWNO - 1 && !ddx; y++)
+                for (x = 2; x < COLNO - 2 && !ddx; x++)
+                    if (IS_DOOR(levl[x][y].typ) && !*in_rooms(x, y, SHOPBASE))
+                        for (k = 0; k < 4; k++) {
+                            int ax = x - fd[k][0], ay = y - fd[k][1], bx = x - 2 * fd[k][0], by = y - 2 * fd[k][1];
+
+                            if (isok(bx, by) && levl[ax][ay].typ == ROOM && levl[bx][by].typ == ROOM && !m_at(ax, ay)
+                                && !m_at(bx, by)) {
+                                ddx = x, ddy = y, dfx = fd[k][0], dfy = fd[k][1];
+                                break;
+                            }
+                        }
+            if (!ddx) {
+                vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: no door with a room before it - done\n");
+                vfp_probe_t = 0;
+                return;
+            }
+        }
+        if (n >= 7 && n <= 11) {
+            levwin->force_redraw();
+            ROOTWIN->draw_windows();
+            snprintf(tag, sizeof tag, "door_%s", sn[n - 7]);
+            vfp_probe_shot(tag);
+            vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: at %d,%d, the door at %d,%d %s\n", u.ux, u.uy,
+                              ddx, ddy, sn[n - 7]);
+        }
+        if (n >= 6 && n <= 10) {
+            int px = dfy, py = dfx, hx = ddx - 2 * dfx, hy = ddy - 2 * dfy; /* aside: a square across */
+
+            if (n - 6 == 2 && isok(hx + px, hy + py) && levl[hx + px][hy + py].typ == ROOM && !m_at(hx + px, hy + py))
+                hx += px, hy += py;
+            else if (n - 6 == 2 && isok(hx - px, hy - py) && levl[hx - px][hy - py].typ == ROOM && !m_at(hx - px, hy - py))
+                hx -= px, hy -= py;
+            if (hx != u.ux || hy != u.uy)
+                teleds(hx, hy, TELEDS_NO_FLAGS);
+            u.dx = u.dy = 0; /* faced at the door outright */
+            vfp_ang = vfp_tang = atan2((double) (ddy + 0.5 - (hy + 0.5)), (double) (ddx + 0.5 - (hx + 0.5)));
+            vfp_faced = true;
+            levl[ddx][ddy].doormask = st[n - 6];
+            newsym(ddx, ddy);
+            gv.vision_full_recalc = 1;
+            vision_recalc(0);
+            flush_screen(1);
+            vfp_x = -1.0;
+            return;
+        }
+    }
+    { /* s257: what lies flat - the way down two squares ahead, a bear trap seen before it */
+        static int sx = 0, sy = 0;
+
+        if (n == 11) {
+            stairway *sw = stairway_find_dir(FALSE);
+            int k;
+
+            if (!sw) {
+                vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: no way down here - done\n");
+                vfp_probe_t = 0;
+                return;
+            }
+            for (k = 0; k < 4 && !sx; k++) {
+                int ax = sw->sx - fd[k][0], ay = sw->sy - fd[k][1], bx = sw->sx - 2 * fd[k][0], by = sw->sy - 2 * fd[k][1];
+
+                if (isok(bx, by) && levl[ax][ay].typ == ROOM && levl[bx][by].typ == ROOM && !m_at(ax, ay) && !m_at(bx, by)
+                    && !t_at(ax, ay)) {
+                    struct trap *tr;
+
+                    sx = sw->sx, sy = sw->sy;
+                    teleds(bx, by, TELEDS_NO_FLAGS);
+                    if ((tr = maketrap(ax, ay, BEAR_TRAP)) != NULL) {
+                        tr->tseen = 1;
+                        newsym(ax, ay);
+                    }
+                    u.dx = u.dy = 0;
+                    vfp_ang = vfp_tang = atan2((double) fd[k][1], (double) fd[k][0]), vfp_faced = true, vfp_x = -1.0;
+                    gv.vision_full_recalc = 1;
+                    vision_recalc(0);
+                    flush_screen(1);
+                }
+            }
+            if (!sx) {
+                vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: no room before the way down - done\n");
+                vfp_probe_t = 0;
+            }
+            return;
+        }
+        if (n == 12) {
+            levwin->force_redraw();
+            ROOTWIN->draw_windows();
+            vfp_probe_shot("flat");
+            vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: at %d,%d, the way down at %d,%d, a bear trap between\n",
+                              u.ux, u.uy, sx, sy);
+        }
     }
     vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: done\n");
     vfp_probe_t = 0;
@@ -24793,17 +25252,22 @@ levelwin::draw()
     vxr_draw(); /* s210: creatures behind walls, outlined */
     vfx_draw(map_centre_x, map_centre_y, view_x, view_y); /* s85 */
     vsp_draw(map_data, map_centre_x, map_centre_y, view_x, view_y); /* s198 */
-    vpath_draw(map_centre_x, map_centre_y, view_x, view_y); /* s125 */
-    vmp_mark(map_centre_x, map_centre_y, view_x, view_y);   /* s130 */
-    vthreat_draw(map_centre_x, map_centre_y, view_x, view_y); /* s144 */
+    if (!vw_photo_clean) { /* s257: the path, the order mark, threat rings, the aim: not in a photo */
+        vpath_draw(map_centre_x, map_centre_y, view_x, view_y); /* s125 */
+        vmp_mark(map_centre_x, map_centre_y, view_x, view_y);   /* s130 */
+        vthreat_draw(map_centre_x, map_centre_y, view_x, view_y); /* s144 */
+    }
     vtele_draw(map_centre_x, map_centre_y, view_x, view_y);   /* s163 */
-    vaim_draw(map_centre_x, map_centre_y, view_x, view_y);  /* s125 */
+    if (!vw_photo_clean)
+        vaim_draw(map_centre_x, map_centre_y, view_x, view_y);  /* s125 */
     vblast_draw(map_centre_x, map_centre_y, view_x, view_y); /* s138 */
     vstair_fade(this->abs_x, this->abs_y, this->w, this->h); /* s216: leaving, arriving */
     vzoom_apply(this->abs_x, this->abs_y, this->w, this->h); /* s121 */
     Uint32 vpf_e = SDL_GetTicks(); /* probe */
     vulture_draw_vignette(this->abs_x, this->abs_y, this->w, this->h); /* s74 */
     Uint32 vpf_f = SDL_GetTicks(); /* probe */
+    if (vw_photo_clean) /* s257: F11's photo - the map alone */
+        goto photo_done;
     vstatus_pulse_draw(this->abs_x, this->abs_y, this->w, this->h); /* s129 */
     vmp_draw(this->abs_x, this->abs_y, this->w, this->h); /* s130 */
     vphoto_draw(this->abs_x, this->abs_y, this->w, this->h); /* s170 */
@@ -24821,6 +25285,7 @@ levelwin::draw()
         vcard_draw(map_data->map_square_description(vhv, 0));
     if (isok(vhv.x, vhv.y) && !vaim_on) /* s135: item / feature card */
         vsq_card_draw(map_data->map_square_description(vhv, 0));
+photo_done:
 
     /* Restore drawing region */
     vulture_set_draw_region(0, 0, vulture_screen->w - 1,
@@ -25628,6 +26093,7 @@ levelwin::handle_keydown_event(window *target, void *result, int sym, int mod,
         }
         vulture_view_rot = (vulture_view_rot + ((sym == SDLK_PAGEUP) ? 3 : 1))
                            & 3;
+        vcam_requarter(sym == SDLK_PAGEUP ? -1 : 1); /* s257 */
         vcam_dirty = true; /* s242 */
         force_redraw();
         pline("View turned to %d degrees.  (PageUp/PageDown)",

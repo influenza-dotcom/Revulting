@@ -854,7 +854,21 @@ extern "C" void vulture_sfx(const char *name)
 	if (!vulture_sound_inited || !vulture_opts.play_effects || !name)
 		return;
 	snprintf(file, sizeof file, "%s.wav", name);
+	/* s257: the interface's own sounds (clicks, order marks, prompts, toasts,
+	   the spotted / alert stingers, the level-up jingle) are not in the room
+	   you stand in - they stay dry */
+	{
+		static const char *const ui[] = { "chime", "card_whoosh", "aim_ready", "aim_fire", "status_bad",
+		                                  "rest_done", "rest_start", "amove_go", "gain", "search_ping",
+		                                  "skill_up", "wake_q", "sleeper_spot", "spotted", "alert" };
+		size_t k;
+
+		vsnd_dry = !strncmp(name, "ui_", 3) || !strncmp(name, "mk_", 3);
+		for (k = 0; k < sizeof ui / sizeof *ui && !vsnd_dry; k++)
+			vsnd_dry = !strcmp(name, ui[k]);
+	}
 	vulture_play_sound(vulture_make_filename(V_SOUND_DIRECTORY, "", file));
+	vsnd_dry = 0;
 }
 
 /*
