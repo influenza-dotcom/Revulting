@@ -5564,6 +5564,31 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
 - The edge scroll stepped the quarter turn's own way; it now steps the
   way the screen's edge points on the floor as the camera shows it.
 
+### 255. The camera glides, and a step brings it back onto you
+
+- The user: "i want the camera to be a bit more tuned and smoother, i
+  played stoneshard and the camera smoothly goes to where your player is
+  and it automatically resets your camera position to center ur character
+  when you move".  Where the camera is drawn now trails where it is set:
+  an offset on the iso picture (vcam_ex / vcam_ey, added to the map's
+  centre) eases out with a time constant of 0.13 s.  levelwin::glide_view
+  sets the view at once and puts the jump (and any drag residual) into
+  that trail; the hero's steps (vulture_display_nhmap), the portrait's
+  click and the edge scroll go through it.  It replaces the step's own
+  camera glide (vtw_gx / vtw_gy, now 0), which moved the camera in
+  lockstep with the hero's slide: now the hero leads a little and the
+  camera catches up.  A new level, or a jump of more than 20 squares: at
+  once.  A middle drag folds the trail into the drag (no jump).
+- A step re-centres the camera on you whether or not you had dragged it
+  away (vulture_cam_follow back on; it used to stay where you left it
+  until you clicked the portrait).
+- mouse_to_map / map_to_mouse now count the drag residual and the trail
+  (they left the residual out: a click with the camera panned part of a
+  square landed up to half a square off).
+- Probe VULTURE_SELFTEST_CAMGLIDE (dragged 300 px aside, then a click on
+  the next square): the hero at 1265 after the drag; after the step 983,
+  974, 968, 963, 961, 960 - settled about 0.9 s after the click.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

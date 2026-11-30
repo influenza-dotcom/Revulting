@@ -367,11 +367,18 @@ static void vulture_display_nhmap(window *win, vulture_event *result, boolean bl
 			bool newlev = !on_level(&cam_lev, &u.uz);
 			bool moved = (u.ux != cam_hx || u.uy != cam_hy);
 
+			/* s255: a step re-centres the camera on you, panned away
+			   or not (the user, after Stoneshard), and it glides there
+			   (levwin->glide_view); a new level: at once */
+			if (!vulture_whatis_active && moved && !newlev) {
+				vulture_cam_follow = true;
+				vulture_cam_manual = false;
+			}
 			if (!vulture_whatis_active
 			    && (vulture_cam_follow || newlev
 			        || (moved && !vulture_cam_manual
 			            && levwin->hero_off_view(u.ux, u.uy))))
-				levwin->set_view(u.ux, u.uy);
+				levwin->glide_view(u.ux, u.uy, newlev);
 			if (newlev)
 				vulture_cam_manual = false; /* s124 */
 			cam_lev = u.uz;

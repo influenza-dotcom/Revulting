@@ -56,6 +56,22 @@ levelwin *levwin;
     (gv.viz_array && (gv.viz_array[y][x] & COULD_SEE) != 0)
 static void vst_add(int, int, int); /* s93: blood stains, defined below */
 static double vpan_px = 0.0, vpan_py = 0.0; /* s79: MMB drag residual */
+/*
+ * IMPLEMENTATION_LOG s255: the camera glides.  The user: "i want the camera
+ * to be a bit more tuned and smoother, i played stoneshard and the camera
+ * smoothly goes to where your player is and it automatically resets your
+ * camera position to center ur character when you move".  Where the camera
+ * is drawn trails where it is set by an offset on the iso picture
+ * (vcam_ex, vcam_ey) that eases out (time constant VCAM_EASE_T): a step, a
+ * re-centring, the portrait's click and the edge scroll set the view at
+ * once and the picture glides after it (glide_view).  It replaces the
+ * step's own camera glide (vtw_gx/gy), which moved the camera in lockstep
+ * with the hero's slide.  And a step re-centres the camera on you, panned
+ * away or not (the camera used to stay where you had dragged it).
+ */
+static double vcam_ex = 0.0, vcam_ey = 0.0; /* s255: the camera's trail (iso px) */
+static Uint32 vcam_elast = 0;
+#define VCAM_EASE_T 0.13 /* s: how long the camera trails behind */
 int vulture_map_draw_msecs = 0;
 int vulture_map_draw_lastmove = 0;
 int vulture_map_highlight_objects = 0;
@@ -193,6 +209,30 @@ levelwin::set_view(int x, int y)
     vpan_px = vpan_py = 0.0; /* s79: a recentre ends any drag offset */
 }
 
+/* s255: the view set to (x, y), the picture gliding there from where it was
+   drawn (a drag's residual folded in); instant (a new level, a jump of more
+   than 20 squares): no glide */
+void
+levelwin::glide_view(int x, int y, bool instant)
+{
+    int va, vb;
+
+    if (instant || abs(x - view_x) > 20 || abs(y - view_y) > 20)
+        vcam_ex = vcam_ey = 0.0;
+    else {
+        v_rot(x - view_x, y - view_y, 4 - vulture_view_rot, &va, &vb);
+        vcam_ex += V_MAP_XMOD * (va - vb) + vpan_px, vcam_ey += V_MAP_YMOD * (va + vb) + vpan_py;
+    }
+    set_view(x, y);
+}
+
+/* s255: the trail still easing out: the idle loop draws at 60 fps */
+static bool
+vcam_gliding(void)
+{
+    return fabs(vcam_ex) + fabs(vcam_ey) > 0.5;
+}
+
 /* s121: mouse-wheel zoom factor (>1 = zoomed in; see vzoom_apply) */
 static double vzoom = 1.0;
 
@@ -288,7 +328,7 @@ vpt_click(void)
     }
     vulture_cam_manual = false; /* s124 */
     if (levwin) {
-        levwin->set_view(u.ux, u.uy);
+        levwin->glide_view(u.ux, u.uy, false); /* s255 */
         levwin->force_redraw();
     }
 }
@@ -571,14 +611,8 @@ vtw_prepare(int vx, int vy)
             vtw_mv[y][x] = 1;
         }
     }
-    if (snap_ok && vtw_snap_vx >= 0 && abs(vx - vtw_snap_vx) <= VTW_REACH
-        && abs(vy - vtw_snap_vy) <= VTW_REACH) {
-        int sx, sy;
-
-        vtw_proj(vx - vtw_snap_vx, vy - vtw_snap_vy, &sx, &sy);
-        vtw_gx = (int) ((1.0 - te) * sx);
-        vtw_gy = (int) ((1.0 - te) * sy);
-    }
+    /* s255: the camera's step glide is the trail now (vcam_ex / vcam_ey): vtw_gx / vtw_gy stay 0 */
+    (void) vx, (void) vy;
 }
 
 /* the art's own facing: +1 right, -1 left, 0 unclear (cached per tile) */
@@ -13352,6 +13386,84 @@ vprobe_push_key(SDL_Keycode k) /* probe: s145 */
     e.type = SDL_KEYUP, e.key.state = SDL_RELEASED;
     SDL_PushEvent(&e);
 }
+/* probe: s255 - VULTURE_SELFTEST_CAMGLIDE: the camera dragged 300 px aside,
+   then a step (a click on the next square): it must glide back onto you -
+   the hero's square's place on the screen logged as it goes */
+static Uint32 vcg_probe_t = 0, vcg_probe_t0 = 0;
+static int vcg_probe_n = 0;
+
+static void
+vcg_probe_tick(Uint32 now)
+{
+    extern SDL_Window *vulture_sdl_window;
+    char p[700];
+    int hx, hy, k;
+
+    if (vcg_probe_n == 0) { /* the drag */
+        if (now - vcg_probe_t < 2500)
+            return;
+        for (k = 0; k < 20; k++) {
+            SDL_Event e;
+
+            memset(&e, 0, sizeof e);
+            e.type = SDL_MOUSEMOTION;
+            e.motion.windowID = vulture_sdl_window ? SDL_GetWindowID(vulture_sdl_window) : 0;
+            e.motion.x = 700 + 15 * (k + 1), e.motion.y = 500;
+            e.motion.xrel = 15, e.motion.yrel = 0;
+            e.motion.state = SDL_BUTTON_MMASK;
+            SDL_PushEvent(&e);
+        }
+        vcg_probe_n = 1, vcg_probe_t = now;
+        return;
+    }
+    if (vcg_probe_n == 1) { /* dragged: then a step */
+        static const int d8[8][2] = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 }, { 1, 1 }, { -1, -1 }, { 1, -1 }, { -1, 1 } };
+        point sq;
+
+        if (now - vcg_probe_t < 700)
+            return;
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        vsp_screen(u.ux, u.uy, &hx, &hy);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camglide probe: dragged, the hero at %d,%d on the screen\n",
+                          hx, hy);
+        snprintf(p, sizeof p, "%s" "\\" "camglide_dragged.bmp", getenv("VULTURE_SELFTEST"));
+        vulture_save_frame_bmp(p);
+        sq.x = u.ux + 1, sq.y = u.uy;
+        for (k = 0; k < 8; k++) {
+            int x = u.ux + d8[k][0], y = u.uy + d8[k][1];
+
+            if (isok(x, y) && ACCESSIBLE(levl[x][y].typ) && !m_at(x, y) && !IS_DOOR(levl[x][y].typ)) {
+                sq.x = x, sq.y = y;
+                break;
+            }
+        }
+        vprobe_push_click(sq);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camglide probe: a step to %d,%d from %d,%d\n", sq.x, sq.y,
+                          u.ux, u.uy);
+        vcg_probe_t0 = vcg_probe_t = now, vcg_probe_n = 2;
+        return;
+    }
+    if (vcg_probe_n < 40) { /* as it glides */
+        if (now - vcg_probe_t < 30)
+            return;
+        vcg_probe_t = now;
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        vsp_screen(u.ux, u.uy, &hx, &hy);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camglide probe: +%u ms the hero (%d,%d) at %d,%d, trail %.1f,%.1f\n",
+                          (unsigned) (now - vcg_probe_t0), u.ux, u.uy, hx, hy, vcam_ex, vcam_ey);
+        if (vcg_probe_n == 6 || vcg_probe_n == 39) {
+            snprintf(p, sizeof p, "%s" "\\" "camglide_%02d.bmp", getenv("VULTURE_SELFTEST"), vcg_probe_n);
+            vulture_save_frame_bmp(p);
+        }
+        vcg_probe_n++;
+        return;
+    }
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "camglide probe: done\n");
+    vcg_probe_t = 0;
+}
+
 static void vgs_probe(int stage, const char *dir); /* s145 probe */
 static void vcontrols_page(void); /* s175 */
 static void vkeys_probe(const char *dir); /* s195 probe */
@@ -13725,6 +13837,8 @@ vulture_idle_bob(bool at_map)
         vfp_probe_tick(now);
     if (vpdir_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s254 */
         vpdir_probe_tick(now);
+    if (vcg_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s255 */
+        vcg_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -13747,7 +13861,7 @@ vulture_idle_bob(bool at_map)
             if (vfx_list[q].kind == 3 && now - vfx_list[q].t0 < vfx_list[q].dur)
                 marker = true;
         if (now - last < ((vsp_active(now) || vstair_busy(now) || vcut_busy(now) || vcam_busy(now) || vspr_busy()
-                           || vfp_busy()) ? 16u
+                           || vfp_busy() || vcam_gliding()) ? 16u
                           : marker ? 25u : vidle_interval)) /* s198, s216, s223, s236: 60 fps */
             return;
     }
@@ -17291,6 +17405,8 @@ vselftest(void)
             vfp_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_PANDIR")) /* probe: s254 a middle drag's way, turned */
             vpdir_probe_t = SDL_GetTicks();
+        if (getenv("VULTURE_SELFTEST_CAMGLIDE")) /* probe: s255 the camera gliding back onto you */
+            vcg_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -24135,8 +24251,19 @@ levelwin::draw()
         int jx, jy;
 
         vimp_offset(&jx, &jy); /* s151: a heavy landing jolts the view */
-        map_centre_x += vtw_gx + (int) vpan_px + jx; /* s79: + MMB drag residual */
-        map_centre_y += vtw_gy + (int) vpan_py + jy;
+        { /* s255: the camera's trail, eased out */
+            Uint32 nowc = SDL_GetTicks();
+            double dtc = vcam_elast ? (nowc - vcam_elast) / 1000.0 : 0.0, kc;
+
+            dtc = dtc < 0.0 ? 0.0 : dtc > 0.1 ? 0.1 : dtc;
+            vcam_elast = nowc;
+            kc = exp(-dtc / VCAM_EASE_T);
+            vcam_ex *= kc, vcam_ey *= kc;
+            if (!vcam_gliding())
+                vcam_ex = vcam_ey = 0.0;
+        }
+        map_centre_x += vtw_gx + (int) vpan_px + (int) floor(vcam_ex + 0.5) + jx; /* s79: + MMB drag residual */
+        map_centre_y += vtw_gy + (int) vpan_py + (int) floor(vcam_ey + 0.5) + jy;
     }
 
     if (vzoom > 1.0 || vpp_wanted())
@@ -24766,10 +24893,19 @@ levelwin::handle_timer_event(window *target, void *result, int time)
             vb = ((v1 - v0) / V_MAP_YMOD - (u1 - u0) / V_MAP_XMOD) / 2.0f;
             mm = fabsf(va) > fabsf(vb) ? fabsf(va) : fabsf(vb);
             if (mm > 1e-4f) {
+                int ox = view_x, oy = view_y;
+
                 v_rot((int) floorf(va / mm * increment + 0.5f), (int) floorf(vb / mm * increment + 0.5f),
                       vulture_view_rot, &mdx, &mdy);
                 view_x += mdx;
                 view_y += mdy;
+                vcam_clamp(map_data, &view_x, &view_y);
+                { /* s255: glides there */
+                    int ea, eb;
+
+                    v_rot(view_x - ox, view_y - oy, 4 - vulture_view_rot, &ea, &eb);
+                    vcam_ex += V_MAP_XMOD * (ea - eb), vcam_ey += V_MAP_YMOD * (ea + eb);
+                }
             }
         }
         }
@@ -24938,6 +25074,7 @@ levelwin::handle_mousemotion_event(window *target, void *result, int xrel,
 
         vulture_cam_follow = false; /* s123/s124: you moved the camera */
         vulture_cam_manual = true;
+        vpan_px += vcam_ex, vpan_py += vcam_ey, vcam_ex = vcam_ey = 0.0; /* s255: from where it is drawn */
 
         { /* s186: every drag event already waiting goes into this one move,
              so one redraw covers them all - a redraw per event (a mouse
@@ -25737,7 +25874,8 @@ levelwin::mouse_to_map(point mouse)
         vulture_persp_unfloor((float) mouse.x, (float) mouse.y, &fu, &fv);
         mouse.x = (int) floorf(fu), mouse.y = (int) floorf(fv);
     }
-    px = mouse.x - (w / 2), py = mouse.y - (h / 2);
+    px = mouse.x - (w / 2 + vtw_gx + (int) vpan_px + (int) floor(vcam_ex + 0.5)); /* s255: as drawn */
+    py = mouse.y - (h / 2 + vtw_gy + (int) vpan_py + (int) floor(vcam_ey + 0.5));
 
     /* §62: screen -> VIEW offset (the stock formula, with the view centre
      * factored out and floor division so negative offsets round the same
@@ -25765,8 +25903,8 @@ levelwin::map_to_mouse(point mappos)
     /* §62: map -> view offset, then the stock projection */
     v_rot(mappos.x - view_x, mappos.y - view_y, 4 - vulture_view_rot, &vj,
           &vi);
-    mouse.x = map_centre_x + V_MAP_XMOD * (vj - vi);
-    mouse.y = map_centre_y + V_MAP_YMOD * (vj + vi);
+    mouse.x = map_centre_x + vtw_gx + (int) vpan_px + (int) floor(vcam_ex + 0.5) + V_MAP_XMOD * (vj - vi); /* s255 */
+    mouse.y = map_centre_y + vtw_gy + (int) vpan_py + (int) floor(vcam_ey + 0.5) + V_MAP_YMOD * (vj + vi);
     if (vulture_persp_live()) { /* s233: where the camera shows it */
         float fx, fy;
 
