@@ -5589,6 +5589,39 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   the next square): the hero at 1265 after the drag; after the step 983,
   974, 968, 963, 961, 960 - settled about 0.9 s after the click.
 
+### 256. Acoustics: the sound of the place you stand in
+
+- The user: "we need acoustics, the game lacks a lot of real atmosphere
+  because the sound scape doesnt actually reflect your environment at
+  all".  allmain.c vulture_acoustics_measure, each turn: how far sound
+  carries in 16 directions (to a wall or rock, a closed door, a tree; a
+  secret door or corridor is a wall to it - it tells nothing), how much
+  open floor it can fill within 14 squares (450 at most), and whether it
+  is the Mines, Gehennom, outdoors, water near, underwater, deaf.
+- vulture_sound.cpp vulture_acoustics_env turns that into a reverb: its
+  decay (0.3 + 1.6 * sqrt(area) / 18 + 0.04 * the mean distance to the
+  walls, shorter where the way is narrow: a corridor ~0.8 s, a room ~1 s,
+  a hall ~1.8 s, a cavern ~2.6 s), its level (wetter as it grows), its
+  brightness (the Mines' rough rock dull, cut stone bright, water near
+  brighter, outdoors almost dry), a pre-delay from the mean distance, and
+  four early echoes off the nearest walls (a corridor's flutter, a hall's
+  slap).  The live reverb eases to a new room over half a second.
+- The reverb (vac_rev_t: freeverb's combs and allpasses, each comb's
+  feedback set for the decay asked, pre-delay, early echoes) runs as
+  SDL_mixer's post-mix on a send bus.  Every effect channel gets vac_effect
+  at each play (SDL_mixer drops a channel's effects when its sound ends):
+  the dry sound filtered and given its gain, its send added to the bus.
+  What you have no line of sight to (vulture_acoustic_occluded: !couldsee)
+  is muffled (650 Hz, 0.55) and heard more through the room; far sounds
+  lose their top.  Footsteps and the water / lava / fountain / sink loops
+  are in the room; the wind barely; speech, the heartbeat and the music
+  stay dry.  Underwater everything is muffled.  VULTURE_NO_ACOUSTICS
+  turns it off.
+- Probe VULTURE_SELFTEST_ACOUSTIC (where you start, a corridor, the
+  biggest room; each measured and an impulse run through a reverb set so):
+  asked 1.10 s measured 1.16, 1.26 / 1.28, 1.76 / 1.92; early echoes 10-12
+  dB under the dry, the tail -2 dB (a room) to +2 dB (a hall).
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

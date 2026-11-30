@@ -473,6 +473,9 @@ extern void vulture_sfx(const char *);
 extern void vulture_anim_drop(int, int);
 extern void vulture_sfx_at(const char *, int, int);
 extern void vulture_ambient(int, int, int, int);
+extern void vulture_acoustics_env(int, const double *, int); /* s256 */
+extern int vulture_acoustic_occluded(int, int);             /* s256 */
+extern void vulture_acoustics_measure(int);                 /* s256 */
 extern void vulture_sfx_at_vol(const char *, int, int, int);
 extern void vulture_replay_capture(void);
 extern void vulture_replay_play(void);

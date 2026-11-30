@@ -37,6 +37,7 @@ static void vulture_play_song(std::string midifilename);
 static void vulture_play_cd_track(std::string cdtrackname);
 static void vulture_play_sound(std::string wavefilename);
 static int vulture_is_music_playing(void);
+static void vac_init(void); /* s256: acoustics, below */
 
 /*******************************************************************/
 
@@ -65,6 +66,7 @@ void vulture_init_sound(void)
 	Mix_AllocateChannels(16); /* s74: footsteps + effects overlap */
 	Mix_ReserveChannels(7);   /* s88/s96: 0 speech, 1-6 ambient loops */
 	Mix_VolumeMusic(MIX_MAX_VOLUME * 55 / 100); /* s74: quieter music */
+	vac_init(); /* s256: acoustics */
 
 	/* Create the sound cache */
 	vulture_cached_sounds = new vulture_cached_sound[V_MAX_CACHED_SOUNDS];
@@ -193,6 +195,403 @@ static Sint16 vsnd_ang = 0;
 static Uint8 vsnd_dist = 0;
 static int vsnd_vol_pending = -1; /* s91: per-sound channel volume */
 static int vsnd_muted = 0;        /* s91: window unfocused (s64) */
+static int vsnd_dx = 0, vsnd_dy = 0; /* s256: where the next positioned sound comes from */
+static int vsnd_dry = 0;             /* s256: the next sound stays dry (no room, no filter) */
+
+/*
+ * IMPLEMENTATION_LOG s256: acoustics.  The user: "we need acoustics, the game
+ * lacks a lot of real atmosphere because the sound scape doesnt actually
+ * reflect your environment at all".  The effects - your footsteps, blows,
+ * spells, the creatures you hear, the water and the lava - now sound in the
+ * space you stand in.  allmain.c measures it each turn (how far sound
+ * carries in 16 directions, how much open floor it can fill, what kind of
+ * place it is) and vulture_acoustics_env turns that into a reverb: its
+ * length (a small stone room rings short, a hall long, a cavern longer), its
+ * level, its brightness (the Mines' rough rock dull, cut stone bright), a
+ * pre-delay, and early echoes off the nearest walls (a corridor's flutter).
+ * Each effect channel runs vac_effect: its dry sound filtered (what you have
+ * no line of sight to is muffled, quieter and heard more through the room's
+ * echo; far sounds lose their top) and sent to the reverb, which
+ * vac_postmix adds to the mix.  Speech (channel 0), the heartbeat and the
+ * music stay dry.  Secret doors and corridors are walls to it.
+ */
+#include <math.h>
+
+#define VAC_NCH 32       /* channels it can follow */
+#define VAC_MAXF 16384   /* frames a mix callback may hold */
+#define VAC_NC 8         /* comb filters a side */
+#define VAC_NA 4         /* allpass filters a side */
+#define VAC_CMAX 2048    /* a comb's longest line (48 kHz) */
+#define VAC_AMAX 1024
+#define VAC_PMAX 6000    /* pre-delay, up to 120 ms at 48 kHz */
+#define VAC_EMAX 12000   /* early echoes, up to 250 ms at 48 kHz */
+
+struct vac_rev_t {         /* a reverb's state (one runs live; the probe makes its own) */
+	float comb[2][VAC_NC][VAC_CMAX];
+	int clen[2][VAC_NC], cidx[2][VAC_NC];
+	float cfs[2][VAC_NC], cfb[2][VAC_NC];
+	float ap[2][VAC_NA][VAC_AMAX];
+	int alen[2][VAC_NA], aidx[2][VAC_NA];
+	float pre[VAC_PMAX];
+	int pidx;
+	float er[VAC_EMAX];
+	int eidx;
+	float rt, wet, damp, pre_s, tap_s[4], tap_g[4];
+	int freq;
+};
+
+struct vac_chan_t {
+	volatile float a, gain, send; /* the sound's filter (1: none), dry gain, send - as asked */
+	float ca, cg, cs;             /* as running (eased toward those over a mix callback) */
+	float lp[2];
+	volatile int reg;
+};
+
+static vac_rev_t *vac_rev = NULL;     /* the live one */
+static vac_chan_t vac_ch[VAC_NCH];
+static float vac_send[VAC_MAXF * 2];  /* the reverb's input this callback */
+static int vac_send_n = 0;
+static int vac_ok = 0, vac_freq = 44100;
+/* the room as last measured (vulture_acoustics_env): what the live reverb eases toward */
+static volatile float vac_t_rt = 0.7f, vac_t_wet = 0.15f, vac_t_damp = 0.35f, vac_t_pre = 0.01f;
+static volatile float vac_t_tap_s[4] = { 0.02f, 0.03f, 0.04f, 0.05f }, vac_t_tap_g[4] = { 0, 0, 0, 0 };
+static volatile int vac_under = 0;    /* underwater: everything muffled */
+
+static const int vac_ctune[VAC_NC] = { 1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617 };
+static const int vac_atune[VAC_NA] = { 556, 441, 341, 225 };
+
+static void vac_rev_init(vac_rev_t *r, int freq)
+{
+	int c, k;
+	double sc = freq / 44100.0;
+
+	memset(r, 0, sizeof *r);
+	r->freq = freq;
+	for (c = 0; c < 2; c++) {
+		for (k = 0; k < VAC_NC; k++) {
+			r->clen[c][k] = (int) ((vac_ctune[k] + (c ? 23 : 0)) * sc);
+			if (r->clen[c][k] >= VAC_CMAX)
+				r->clen[c][k] = VAC_CMAX - 1;
+		}
+		for (k = 0; k < VAC_NA; k++) {
+			r->alen[c][k] = (int) ((vac_atune[k] + (c ? 23 : 0)) * sc);
+			if (r->alen[c][k] >= VAC_AMAX)
+				r->alen[c][k] = VAC_AMAX - 1;
+		}
+	}
+	r->rt = -1.0f;
+}
+
+/* the combs' feedback for a decay of rt seconds (to -60 dB) */
+static void vac_rev_rt(vac_rev_t *r, float rt)
+{
+	int c, k;
+
+	rt = rt < 0.1f ? 0.1f : rt > 6.0f ? 6.0f : rt;
+	if (fabsf(rt - r->rt) < 0.003f)
+		return;
+	r->rt = rt;
+	for (c = 0; c < 2; c++)
+		for (k = 0; k < VAC_NC; k++)
+			r->cfb[c][k] = (float) pow(10.0, -3.0 * r->clen[c][k] / (r->freq * (double) rt));
+}
+
+/* one frame: in (the send, stereo) -> out (the wet, stereo) */
+static inline void vac_rev_frame(vac_rev_t *r, float inl, float inr, float *outl, float *outr)
+{
+	float in = (inl + inr) * 0.5f, x, erl = 0.0f, err = 0.0f, o[2];
+	int c, k, d;
+
+	/* the pre-delay */
+	r->pre[r->pidx] = in;
+	d = r->pidx - (int) (r->pre_s * r->freq);
+	while (d < 0)
+		d += VAC_PMAX;
+	x = r->pre[d];
+	if (++r->pidx >= VAC_PMAX)
+		r->pidx = 0;
+	/* early echoes off the nearest walls, side to side */
+	r->er[r->eidx] = in;
+	for (k = 0; k < 4; k++) {
+		int e;
+
+		if (r->tap_g[k] <= 0.0f)
+			continue;
+		e = r->eidx - (int) (r->tap_s[k] * r->freq);
+		while (e < 0)
+			e += VAC_EMAX;
+		if (k & 1)
+			err += r->er[e] * r->tap_g[k], erl += r->er[e] * r->tap_g[k] * 0.35f;
+		else
+			erl += r->er[e] * r->tap_g[k], err += r->er[e] * r->tap_g[k] * 0.35f;
+	}
+	if (++r->eidx >= VAC_EMAX)
+		r->eidx = 0;
+	/* the tail: parallel combs (damped), then allpasses - each side its own */
+	x *= 0.07f; /* a middling room's tail ~3 dB under the dry sound, a cave's over it (freeverb's 0.015: 15 under) */
+	for (c = 0; c < 2; c++) {
+		float acc = 0.0f;
+
+		for (k = 0; k < VAC_NC; k++) {
+			float *b = r->comb[c][k], y = b[r->cidx[c][k]];
+
+			r->cfs[c][k] = y * (1.0f - r->damp) + r->cfs[c][k] * r->damp;
+			b[r->cidx[c][k]] = x + r->cfs[c][k] * r->cfb[c][k];
+			if (++r->cidx[c][k] >= r->clen[c][k])
+				r->cidx[c][k] = 0;
+			acc += y;
+		}
+		for (k = 0; k < VAC_NA; k++) {
+			float *b = r->ap[c][k], bo = b[r->aidx[c][k]];
+
+			b[r->aidx[c][k]] = acc + bo * 0.5f;
+			acc = bo - acc;
+			if (++r->aidx[c][k] >= r->alen[c][k])
+				r->aidx[c][k] = 0;
+		}
+		o[c] = acc;
+	}
+	*outl = o[0] * r->wet * 2.4f + erl * r->wet * 1.6f;
+	*outr = o[1] * r->wet * 2.4f + err * r->wet * 1.6f;
+}
+
+static inline Sint16 vac_clamp(float v)
+{
+	return (Sint16) (v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int) v);
+}
+
+/* a channel's sound: filtered, given its gain, sent to the reverb */
+static void SDLCALL vac_effect(int chan, void *stream, int len, void *udata)
+{
+	Sint16 *s = (Sint16 *) stream;
+	int n = len / 4, i;
+	vac_chan_t *c;
+	float a0, a1, g0, g1, s0, s1;
+
+	(void) udata;
+	if (!vac_ok || chan < 0 || chan >= VAC_NCH)
+		return;
+	c = &vac_ch[chan];
+	n = n > VAC_MAXF ? VAC_MAXF : n;
+	a0 = c->ca, g0 = c->cg, s0 = c->cs;
+	a1 = vac_under ? (c->a < 0.07f ? c->a : 0.07f) : c->a, g1 = c->gain, s1 = c->send;
+	for (i = 0; i < n; i++) {
+		float t = n > 1 ? (float) i / (n - 1) : 1.0f, a = a0 + (a1 - a0) * t, g = g0 + (g1 - g0) * t;
+		float sd = s0 + (s1 - s0) * t, l = s[2 * i], r = s[2 * i + 1];
+
+		c->lp[0] += a * (l - c->lp[0]), c->lp[1] += a * (r - c->lp[1]);
+		l = c->lp[0] * g, r = c->lp[1] * g;
+		s[2 * i] = vac_clamp(l), s[2 * i + 1] = vac_clamp(r);
+		vac_send[2 * i] += l * sd, vac_send[2 * i + 1] += r * sd;
+	}
+	c->ca = a1, c->cg = g1, c->cs = s1;
+	if (n > vac_send_n)
+		vac_send_n = n;
+}
+
+static void SDLCALL vac_done(int chan, void *udata)
+{
+	(void) udata;
+	if (chan >= 0 && chan < VAC_NCH)
+		vac_ch[chan].reg = 0;
+}
+
+/* after the mix: the reverb of everything sent to it this callback, added */
+static void SDLCALL vac_postmix(void *udata, Uint8 *stream, int len)
+{
+	Sint16 *s = (Sint16 *) stream;
+	int n = len / 4, i, k;
+	vac_rev_t *r = vac_rev;
+
+	(void) udata;
+	if (!vac_ok || !r)
+		return;
+	n = n > VAC_MAXF ? VAC_MAXF : n;
+	{ /* the room eases toward the one last measured (over about half a second) */
+		float e = 1.0f - (float) exp(-(double) n / r->freq / 0.45);
+
+		vac_rev_rt(r, r->rt + (vac_t_rt - r->rt) * e);
+		r->wet += (vac_t_wet - r->wet) * e;
+		r->damp += (vac_t_damp - r->damp) * e;
+		r->pre_s += (vac_t_pre - r->pre_s) * e;
+		for (k = 0; k < 4; k++)
+			r->tap_s[k] += (vac_t_tap_s[k] - r->tap_s[k]) * e, r->tap_g[k] += (vac_t_tap_g[k] - r->tap_g[k]) * e;
+	}
+	for (i = 0; i < n; i++) {
+		float wl, wr;
+
+		vac_rev_frame(r, vac_send[2 * i], vac_send[2 * i + 1], &wl, &wr);
+		if (!vsnd_muted) /* s64: the window in the background - silent */
+			s[2 * i] = vac_clamp(s[2 * i] + wl), s[2 * i + 1] = vac_clamp(s[2 * i + 1] + wr);
+	}
+	k = vac_send_n > n ? vac_send_n : n;
+	memset(vac_send, 0, sizeof(float) * 2 * (size_t) (k > VAC_MAXF ? VAC_MAXF : k));
+	vac_send_n = 0;
+}
+
+static void vac_init(void)
+{
+	int freq, chans;
+	Uint16 fmt;
+
+	if (vac_ok || getenv("VULTURE_NO_ACOUSTICS") || !Mix_QuerySpec(&freq, &fmt, &chans))
+		return;
+	if (fmt != AUDIO_S16SYS || chans != 2 || freq < 8000 || freq > 48000)
+		return;
+	vac_rev = new vac_rev_t;
+	vac_rev_init(vac_rev, freq);
+	vac_rev->wet = vac_t_wet, vac_rev->damp = vac_t_damp, vac_rev->pre_s = vac_t_pre;
+	vac_rev_rt(vac_rev, vac_t_rt);
+	vac_freq = freq;
+	vac_ok = 1;
+	Mix_SetPostMix(vac_postmix, NULL);
+}
+
+/* the filter, gain and send for the sound just started (or still looping) on
+   ch: fc its cut-off in Hz (0: none), send its share of the reverb */
+static void vac_attach(int ch, float fc, float gain, float send, bool fresh)
+{
+	vac_chan_t *c;
+	float a;
+
+	if (!vac_ok || ch < 0 || ch >= VAC_NCH)
+		return;
+	c = &vac_ch[ch];
+	a = fc <= 0.0f || fc >= vac_freq * 0.45f ? 1.0f : 1.0f - (float) exp(-2.0 * 3.14159265358979 * fc / vac_freq);
+	c->a = a, c->gain = gain, c->send = send;
+	if (fresh || !c->reg) {
+		c->ca = a, c->cg = gain, c->cs = send;
+		c->lp[0] = c->lp[1] = 0.0f;
+	}
+	if (!c->reg && Mix_RegisterEffect(ch, vac_effect, vac_done, NULL))
+		c->reg = 1;
+}
+
+extern "C" int vulture_acoustic_occluded(int dx, int dy); /* allmain.c */
+
+/* a positioned sound's filter: muffled out of sight, its top lost with distance */
+static void vac_attach_at(int ch, int dx, int dy, float vol, bool fresh)
+{
+	int d = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+
+	if (vulture_acoustic_occluded(dx, dy))
+		vac_attach(ch, 650.0f, 0.55f, 1.6f * vol, fresh);
+	else
+		vac_attach(ch, 17000.0f / (1.0f + 0.12f * d), 1.0f, (1.0f + 0.04f * d) * vol, fresh);
+}
+
+/*
+ * s256: allmain.c, each turn - the place you stand in: area (open squares
+ * sound can fill within 14, 450 at most), d (how far it carries in 16
+ * directions, squares), flags (1 a cave, 2 Gehennom, 4 outdoors, 8 water
+ * near, 16 underwater, 32 deaf)
+ */
+extern "C" void vulture_acoustics_env(int area, const double *d, int flags)
+{
+	static FILE *probe = NULL;
+	double mfp = 0.0, w = 99.0, s, rt, wet, damp, near[4];
+	int k, j;
+	const double sq = 2.5 / 343.0; /* a square's width, in seconds of sound */
+
+	if (!vac_ok)
+		return;
+	for (k = 0; k < 16; k++)
+		mfp += d[k] / 16.0;
+	for (k = 0; k < 8; k++) /* the narrowest way across */
+		w = d[k] + d[k + 8] < w ? d[k] + d[k + 8] : w;
+	s = sqrt((double) area) / 18.0;
+	s = s > 1.3 ? 1.3 : s;
+	rt = 0.3 + 1.6 * s + 0.04 * (mfp > 15.0 ? 15.0 : mfp);
+	rt *= 0.6 + 0.4 * (w > 4.0 ? 4.0 : w) / 4.0; /* a narrow way rings short (and flutters) */
+	damp = (flags & 1) ? 0.5 : (flags & 2) ? 0.42 : 0.3;
+	if (flags & 8)
+		damp -= 0.08; /* water near: brighter */
+	wet = 0.10 + 0.09 * rt;
+	if (flags & 4) /* outdoors: little comes back */
+		rt = 0.6, wet *= 0.35, damp = 0.7;
+	if (flags & 32)
+		wet = 0.0;
+	for (k = 0; k < 4; k++) /* the nearest walls, for the early echoes */
+		near[k] = 99.0;
+	for (k = 0; k < 16; k++) {
+		double v = d[k];
+
+		for (j = 0; j < 4; j++)
+			if (v < near[j]) {
+				double tmp = near[j];
+
+				near[j] = v, v = tmp;
+			}
+	}
+	vac_t_rt = (float) rt, vac_t_wet = (float) wet, vac_t_damp = (float) damp;
+	vac_t_pre = (float) (mfp * sq * 0.5 < 0.004 ? 0.004 : mfp * sq * 0.5 > 0.06 ? 0.06 : mfp * sq * 0.5);
+	for (k = 0; k < 4; k++) {
+		bool far_ = near[k] > 30.0 || (flags & 4);
+
+		vac_t_tap_s[k] = (float) (2.0 * (near[k] < 0.5 ? 0.5 : near[k]) * sq);
+		vac_t_tap_s[k] = vac_t_tap_s[k] > 0.24f ? 0.24f : vac_t_tap_s[k];
+		vac_t_tap_g[k] = far_ ? 0.0f : (float) (0.40 / (1.0 + 0.25 * near[k]));
+	}
+	vac_under = (flags & 16) != 0;
+	if (getenv("VULTURE_SELFTEST_ACOUSTIC")) { /* probe: the room as heard */
+		if (!probe)
+			probe = fopen((std::string(getenv("VULTURE_SELFTEST")) + "\\acoustic.txt").c_str(), "a");
+		if (probe) {
+			fprintf(probe, "area %d mfp %.1f narrow %.1f flags %d -> rt %.2f wet %.2f damp %.2f pre %.0f ms taps %.0f/%.2f %.0f/%.2f\n",
+				area, mfp, w, flags, rt, wet, damp, vac_t_pre * 1000.0, vac_t_tap_s[0] * 1000.0, vac_t_tap_g[0],
+				vac_t_tap_s[1] * 1000.0, vac_t_tap_g[1]);
+			fflush(probe);
+		}
+	}
+}
+
+/* probe: an impulse through a reverb set as the room now is - how long its
+   tail takes to fall 30 dB, doubled (its RT60), logged */
+extern "C" void vulture_acoustics_probe(void)
+{
+	vac_rev_t *r;
+	double peak = 0.0, t30 = -1.0, e = 0.0, late = 0.0, dry = 0.0, early = 0.0;
+	int i, n, win, past;
+	FILE *f;
+
+	if (!vac_ok || !getenv("VULTURE_SELFTEST"))
+		return;
+	r = new vac_rev_t;
+	vac_rev_init(r, vac_freq);
+	r->wet = vac_t_wet, r->damp = vac_t_damp, r->pre_s = vac_t_pre;
+	for (i = 0; i < 4; i++)
+		r->tap_s[i] = vac_t_tap_s[i], r->tap_g[i] = vac_t_tap_g[i];
+	vac_rev_rt(r, vac_t_rt);
+	n = vac_freq * 4, win = vac_freq / 50, past = vac_freq / 20; /* 20 ms windows; the tail from 50 ms */
+	for (i = 0; i < n; i++) {
+		float l, rr, in = i < 64 ? 20000.0f : 0.0f;
+		double en;
+
+		dry += 2.0 * (double) in * in;
+		vac_rev_frame(r, in, in, &l, &rr);
+		en = (double) l * l + (double) rr * rr;
+		if (i >= past)
+			late += en, e += en;
+		else
+			early += en;
+		if (i >= past && (i - past + 1) % win == 0) { /* the tail's fall, from its loudest */
+			if (e > peak)
+				peak = e;
+			else if (t30 < 0.0 && e < peak * 0.001)
+				t30 = (double) (i + 1 - past) / vac_freq;
+			e = 0.0;
+		}
+	}
+	f = fopen((std::string(getenv("VULTURE_SELFTEST")) + "\\acoustic.txt").c_str(), "a");
+	if (f) {
+		fprintf(f, "impulse: asked rt %.2f, the tail fell 30 dB in %.2f s (rt60 ~%.2f); early echoes %.1f dB, "
+			"tail %.1f dB of the dry\n",
+			vac_t_rt, t30, t30 > 0 ? t30 * 2.0 : -1.0, 10.0 * log10(early / dry + 1e-12),
+			10.0 * log10(late / dry + 1e-12));
+		fclose(f);
+	}
+	delete r;
+}
 
 static void vulture_play_sound(std::string wavefilename)
 {
@@ -234,6 +633,17 @@ static void vulture_play_sound(std::string wavefilename)
 		/* s88: stereo position for vulture_sfx_at(); every other sound
 		 * clears any position a previous sound left on this channel */
 		if (ch >= 0) {
+			{ /* s256: in the room you are in - a positioned one filtered by where it is */
+				float vol = (vsnd_vol_pending >= 0 ? vsnd_vol_pending : MIX_MAX_VOLUME) / 128.0f
+				            * (chunk ? chunk->volume : MIX_MAX_VOLUME) / 128.0f;
+
+				if (vsnd_dry)
+					vac_attach(ch, 0.0f, 1.0f, 0.0f, true);
+				else if (vsnd_pos_pending)
+					vac_attach_at(ch, vsnd_dx, vsnd_dy, vol, true);
+				else
+					vac_attach(ch, 0.0f, 1.0f, vol, true);
+			}
 			if (vsnd_pos_pending)
 				Mix_SetPosition(ch, vsnd_ang, vsnd_dist);
 			else
@@ -384,8 +794,12 @@ extern "C" void vulture_sfx_footstep(int water)
 		loaded = 1;
 	}
 	c = water ? splash : steps[rand() % 4];
-	if (c)
-		Mix_PlayChannel(-1, c, 0);
+	if (c) {
+		int ch = Mix_PlayChannel(-1, c, 0);
+
+		if (ch >= 0) /* s256: your steps in the room you are in */
+			vac_attach(ch, 0.0f, 1.0f, c->volume / 128.0f, true);
+	}
 }
 
 
@@ -481,6 +895,7 @@ extern "C" void vulture_sfx_at(const char *name, int dx, int dy)
 		return;
 	snprintf(file, sizeof file, "%s.wav", name);
 	vsnd_dir(dx, dy, &vsnd_ang, &vsnd_dist);
+	vsnd_dx = dx, vsnd_dy = dy; /* s256 */
 	vsnd_pos_pending = 1;
 	vulture_play_sound(vulture_make_filename(V_SOUND_DIRECTORY, "", file));
 	vsnd_pos_pending = 0;
@@ -524,9 +939,21 @@ extern "C" void vulture_ambient(int type, int present, int dx, int dy)
 		Mix_VolumeChunk(vamb_chunk[type], vamb_vol[type]);
 	}
 	vsnd_dir(dx, dy, &ang, &dist);
-	if (!vamb_on[type] || !Mix_Playing(ch)) {
-		Mix_FadeInChannel(ch, vamb_chunk[type], -1, 900);
-		vamb_on[type] = 1;
+	{
+		bool fresh = !vamb_on[type] || !Mix_Playing(ch);
+
+		if (fresh) {
+			Mix_FadeInChannel(ch, vamb_chunk[type], -1, 900);
+			vamb_on[type] = 1;
+		}
+		/* s256: the room hears it too - from where it is (out of sight muffled);
+		   the wind little; your own heartbeat not at all */
+		if (type == 5)
+			vac_attach(ch, 0.0f, 1.0f, 0.0f, fresh);
+		else if (type == 4)
+			vac_attach(ch, 0.0f, 1.0f, 0.25f * vamb_vol[type] / 128.0f, fresh);
+		else
+			vac_attach_at(ch, dx, dy, vamb_vol[type] / 128.0f, fresh);
 	}
 	Mix_SetPosition(ch, ang, dist);
 }

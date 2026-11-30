@@ -7,6 +7,7 @@
 
 #include "hack.h"
 #include "vulture_bark.h" /* s113 */
+#include <math.h>         /* s256: the acoustics' rays */
 
 #ifndef NO_SIGNAL
 #include <signal.h>
@@ -769,6 +770,8 @@ vulture_qol_pass(void)
         /* s96: heartbeat below a quarter of HP */
         vulture_ambient(5, !Deaf && hp > 0 && hpmax > 0 && hp * 4 < hpmax,
                         0, 0);
+        /* s256: the acoustics of where you stand, for the reverb */
+        vulture_acoustics_measure(best[1] <= 3 || best[2] <= 3);
     }
 
     /* s91: monsters you can't see that moved within 9 squares are heard -
@@ -1318,3 +1321,77 @@ timet_delta(time_t etim, time_t stim) /* end and start times */
 }
 
 /*allmain.c*/
+
+/* IMPLEMENTATION_LOG s256: sound from (u.ux + dx, u.uy + dy) has no straight
+   way to you (the reverb muffles it) */
+int
+vulture_acoustic_occluded(int dx, int dy)
+{
+    coordxy x = u.ux + dx, y = u.uy + dy;
+
+    return isok(x, y) && !couldsee(x, y);
+}
+
+/* s256: does sound stop at (x, y)?  A wall or rock, a closed door, a tree -
+   and a secret door or corridor, which are walls to it (it tells nothing) */
+static boolean
+vacoustic_blocks(coordxy x, coordxy y)
+{
+    return !isok(x, y) || IS_OBSTRUCTED(levl[x][y].typ) || closed_door(x, y);
+}
+
+/* s256: the acoustics of where you stand: how far sound carries in 16
+   directions, how much open floor it can fill within 14 squares (450 at
+   most), what kind of place it is - for the reverb (vulture_acoustics_env).
+   water_near: a pool or a fountain within 3 */
+void
+vulture_acoustics_measure(int water_near)
+{
+    static coordxy qx[29 * 29], qy[29 * 29];
+    static char seen[29][29];
+    double dd[16];
+    int k, head = 0, tail = 0, area = 0, fl = 0;
+
+    if (!u.ux)
+        return;
+    for (k = 0; k < 16; k++) {
+        double an = k * 0.39269908169872414, cx = cos(an), cy = sin(an), tt;
+
+        for (tt = 0.5; tt < 18.0; tt += 0.5)
+            if (vacoustic_blocks((coordxy) floor(u.ux + 0.5 + tt * cx), (coordxy) floor(u.uy + 0.5 + tt * cy)))
+                break;
+        dd[k] = tt;
+    }
+    (void) memset(seen, 0, sizeof seen);
+    qx[tail] = u.ux, qy[tail] = u.uy, tail++, seen[14][14] = 1;
+    while (head < tail && area < 450) {
+        coordxy x = qx[head], y = qy[head];
+        int ex, ey;
+
+        head++, area++;
+        for (ex = -1; ex <= 1; ex++)
+            for (ey = -1; ey <= 1; ey++) {
+                coordxy nx = x + ex, ny = y + ey;
+                int ix = nx - u.ux + 14, iy = ny - u.uy + 14;
+
+                if ((!ex && !ey) || ix < 0 || iy < 0 || ix > 28 || iy > 28 || seen[iy][ix]
+                    || vacoustic_blocks(nx, ny))
+                    continue;
+                seen[iy][ix] = 1;
+                qx[tail] = nx, qy[tail] = ny, tail++;
+            }
+    }
+    if (In_mines(&u.uz))
+        fl |= 1;
+    if (Inhell)
+        fl |= 2;
+    if (svl.level.flags.arboreal && levl[u.ux][u.uy].roomno == NO_ROOM)
+        fl |= 4;
+    if (water_near)
+        fl |= 8;
+    if (Underwater)
+        fl |= 16;
+    if (Deaf)
+        fl |= 32;
+    vulture_acoustics_env(area, dd, fl);
+}

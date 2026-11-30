@@ -13464,6 +13464,56 @@ vcg_probe_tick(Uint32 now)
     vcg_probe_t = 0;
 }
 
+/* probe: s256 - VULTURE_SELFTEST_ACOUSTIC: the acoustics where you start,
+   in a corridor and in the middle of the biggest room - each measured, and
+   an impulse through the reverb as set (acoustic.txt) */
+extern "C" void vulture_acoustics_measure(int water_near); /* allmain.c */
+extern "C" void vulture_acoustics_probe(void);             /* vulture_sound.cpp */
+static Uint32 vacp_probe_t = 0;
+static int vacp_probe_n = 0;
+
+static void
+vacp_probe_tick(Uint32 now)
+{
+    static const char *const nm[3] = { "where you start", "a corridor", "the biggest room" };
+    int x, y, bx = 0, by = 0;
+
+    if (now - vacp_probe_t < (vacp_probe_n ? 1200u : 2500u))
+        return;
+    vacp_probe_t = SDL_GetTicks();
+    if (vacp_probe_n == 1) {
+        for (y = 1; y < ROWNO - 1 && !bx; y++)
+            for (x = 2; x < COLNO - 1; x++)
+                if (levl[x][y].typ == CORR && !m_at(x, y)) {
+                    bx = x, by = y;
+                    break;
+                }
+    } else if (vacp_probe_n == 2) {
+        int k, best = -1, ba = 0;
+
+        for (k = 0; k < svn.nroom; k++) {
+            int ar = (svr.rooms[k].hx - svr.rooms[k].lx + 1) * (svr.rooms[k].hy - svr.rooms[k].ly + 1);
+
+            if (ar > ba)
+                ba = ar, best = k;
+        }
+        if (best >= 0)
+            bx = (svr.rooms[best].lx + svr.rooms[best].hx) / 2, by = (svr.rooms[best].ly + svr.rooms[best].hy) / 2;
+    }
+    if (bx && isok(bx, by) && ACCESSIBLE(levl[bx][by].typ) && !m_at(bx, by)) {
+        teleds(bx, by, TELEDS_NO_FLAGS);
+        vision_recalc(0);
+    }
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "acoustic probe %d: %s, at %d,%d\n", vacp_probe_n,
+                      nm[vacp_probe_n], u.ux, u.uy);
+    vulture_acoustics_measure(0);
+    vulture_acoustics_probe();
+    if (++vacp_probe_n >= 3) {
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "acoustic probe: done\n");
+        vacp_probe_t = 0;
+    }
+}
+
 static void vgs_probe(int stage, const char *dir); /* s145 probe */
 static void vcontrols_page(void); /* s175 */
 static void vkeys_probe(const char *dir); /* s195 probe */
@@ -13839,6 +13889,8 @@ vulture_idle_bob(bool at_map)
         vpdir_probe_tick(now);
     if (vcg_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s255 */
         vcg_probe_tick(now);
+    if (vacp_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s256 */
+        vacp_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -17407,6 +17459,8 @@ vselftest(void)
             vpdir_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_CAMGLIDE")) /* probe: s255 the camera gliding back onto you */
             vcg_probe_t = SDL_GetTicks();
+        if (getenv("VULTURE_SELFTEST_ACOUSTIC")) /* probe: s256 the acoustics of three places */
+            vacp_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
