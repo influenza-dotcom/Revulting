@@ -5517,6 +5517,53 @@ Inspired by Pathos: NetHack Codex's "comprehensive inbuilt help on all items, en
   normal the same.  The see-through tops round you are as they were.
   The rest of the sweep looked right.
 
+### 253. A first-person view in the top-left corner
+
+- The user: "add a first person view in the top left".  levelwin
+  draw_fpview (called after vrt_draw, so under the time label; the
+  tooltips and cards still go over it): a grid raycaster in the old
+  dungeon crawlers' manner, drawn on the CPU into a 420 x 236 panel.
+  It looks the way you last moved (u.dx / u.dy, eased over ~0.1 s; before
+  you move, up the screen) from the back of your square (0.4 behind its
+  middle, pulled in if that is a wall mid-glide), gliding after each step.
+- Walls: each wall style's south face sheared flat (from the HD art), the
+  style the map gives that wall seen from the square in front
+  (get_wall_decor, a jamb plain as s232); closed doors the door's art
+  sheared flat with the wall's stone round its arch; the unknown dark
+  rock (the tops' grain).  Floors: the floor art (as get_floor_tile picks
+  it) unfolded from its diamond onto the square, laid as the view is
+  turned, at four sizes (halved by box filter) chosen by how much floor a
+  pixel covers (no shimmer), near rows blended; a dark rock ceiling.
+  Creatures, things and standing furniture the map shows stand as
+  cut-outs, far to near, behind the walls in front (a z per column);
+  nothing on your own square.  It reads the map as the hero knows it (the
+  glyphs: no unseen square, no secret door).  Light: the light grid
+  (vl_R/G/B over VL_LIT: torches, your light, the fog of war), held to
+  1.15 (past it the art washed out white), fading with distance; blind
+  black, engulfed red-dark, underwater blue.
+- It is drawn again only when something it shows changed: turning or
+  gliding, the map (map_update sets vfp_dirty), its torches' flicker after
+  150 ms; otherwise the panel is shown as it was (the mean frame went
+  7.2 -> 11.3 ms drawn every frame; with this 7.1).
+- F10 shows / hides it (kept in fpview.txt; on the controls page).
+  Hovering it gives a tooltip and not the map's hover; clicks on it do
+  not reach the map.  Probe VULTURE_SELFTEST_FPV (facing each way, then
+  from three squares off looking back).
+
+### 254. Middle-drag and edge scroll follow the turned, tilted camera
+
+- The user: "middle mouse also doesnt work with the camera changes".  A
+  middle drag moved the map by the pointer's screen motion taken for the
+  art's own view: turned (the user plays at 30) the map slid aslant, and
+  tilted at the wrong pace.  Now the floor under the pointer stays under
+  it: the drag moves the map by the floor point under the pointer's new
+  place less the one under its old place (vulture_persp_unfloor, the
+  zoom undone first; capped toward the horizon).  Probe
+  VULTURE_SELFTEST_PANDIR at turn 30, tilt 32: the square under the
+  pointer 73.01,3.27 before a 160 px drag and 73.02,3.29 after.
+- The edge scroll stepped the quarter turn's own way; it now steps the
+  way the screen's edge points on the floor as the camera shows it.
+
 ## 6. Open risks
 
 - R1 **Build system mismatch:** RESOLVED — WSL2 Unix build chosen; both 5.0.0 and Vulture build cleanly.

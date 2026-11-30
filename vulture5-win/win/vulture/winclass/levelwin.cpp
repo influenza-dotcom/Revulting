@@ -4687,6 +4687,9 @@ vbob_wanted(void)
 
 /* wait timeout for the input loop: shorter while something is bobbing */
 static Uint32 vidle_interval = 33; /* s85: grows if frames are slow; s147: 30 fps */
+static bool vfp_busy(void);       /* s253: the first-person view, below */
+static Uint32 vfp_probe_t = 0;    /* probe: s253 */
+static void vfp_probe_tick(Uint32 now);
 
 static bool vsp_active(Uint32 now); /* s198 */
 
@@ -10497,6 +10500,70 @@ vcam_pan_probe_tick(Uint32 now)
     vcam_pan_probe_n++;
 }
 
+/* probe: s254 - VULTURE_SELFTEST_PANDIR: a middle drag 160 px right, then 160
+   px down, pushed as mouse motion: the hero must move on the screen as the
+   pointer did, however the camera is turned and tilted */
+static Uint32 vpdir_probe_t = 0;
+static int vpdir_probe_n = 0, vpdir_hx = 0, vpdir_hy = 0;
+static double vpdir_wx = 0.0, vpdir_wy = 0.0; /* the square (fractional) under the drag's start */
+
+/* the map square (fractional) the floor seen at screen (sx, sy) is, this frame (view not turned a quarter) */
+static void
+vpdir_world(float sx, float sy, double *wx, double *wy)
+{
+    float u, v;
+    double du, dv;
+
+    vulture_persp_unfloor(sx, sy, &u, &v);
+    du = u - vsp_cx, dv = v - vsp_cy;
+    *wx = vsp_vx + (du / V_MAP_XMOD + dv / V_MAP_YMOD) / 2.0;
+    *wy = vsp_vy + (dv / V_MAP_YMOD - du / V_MAP_XMOD) / 2.0;
+}
+
+static void
+vpdir_probe_tick(Uint32 now)
+{
+    extern SDL_Window *vulture_sdl_window;
+    static const int dx[2] = { 8, 0 }, dy[2] = { 0, 8 };
+    int k, hx, hy;
+
+    if (now - vpdir_probe_t < (vpdir_probe_n ? 600u : 2500u))
+        return;
+    vpdir_probe_t = SDL_GetTicks();
+    levwin->force_redraw();
+    ROOTWIN->draw_windows();
+    vsp_screen(u.ux, u.uy, &hx, &hy);
+    if (vpdir_probe_n > 0) {
+        double ex2, ey2;
+
+        vpdir_world(900.0f + 20 * dx[vpdir_probe_n - 1], 500.0f + 20 * dy[vpdir_probe_n - 1], &ex2, &ey2);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__,
+                          "pandir probe: drag %d (%d, %d) moved the hero %d, %d; the square under the pointer "
+                          "%.2f,%.2f before, %.2f,%.2f after\n",
+                          vpdir_probe_n - 1, 20 * dx[vpdir_probe_n - 1], 20 * dy[vpdir_probe_n - 1], hx - vpdir_hx,
+                          hy - vpdir_hy, vpdir_wx, vpdir_wy, ex2, ey2);
+    }
+    vpdir_hx = hx, vpdir_hy = hy;
+    vpdir_world(900.0f, 500.0f, &vpdir_wx, &vpdir_wy);
+    if (vpdir_probe_n >= 2) {
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "pandir probe: done\n");
+        vpdir_probe_t = 0;
+        return;
+    }
+    for (k = 0; k < 20; k++) {
+        SDL_Event e;
+
+        memset(&e, 0, sizeof e);
+        e.type = SDL_MOUSEMOTION;
+        e.motion.windowID = vulture_sdl_window ? SDL_GetWindowID(vulture_sdl_window) : 0;
+        e.motion.x = 900 + dx[vpdir_probe_n] * (k + 1), e.motion.y = 500 + dy[vpdir_probe_n] * (k + 1);
+        e.motion.xrel = dx[vpdir_probe_n], e.motion.yrel = dy[vpdir_probe_n];
+        e.motion.state = SDL_BUTTON_MMASK;
+        SDL_PushEvent(&e);
+    }
+    vpdir_probe_n++;
+}
+
 /* probe: s238 - VULTURE_SELFTEST_SPRTURN: the room you start in with the
    creatures held turned -32, -16, 0, 16, 32 degrees */
 static Uint32 vspr_probe_t = 0;
@@ -13654,6 +13721,10 @@ vulture_idle_bob(bool at_map)
         vtwp_probe_tick(now);
     if (vseam_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s251 */
         vseam_probe_tick(now);
+    if (vfp_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s253 */
+        vfp_probe_tick(now);
+    if (vpdir_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s254 */
+        vpdir_probe_tick(now);
     if (vgrade_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s212 */
         vgrade_probe_tick(now);
     if (vrefl_probe_t && at_map && getenv("VULTURE_SELFTEST")) /* probe: s213 */
@@ -13675,7 +13746,8 @@ vulture_idle_bob(bool at_map)
         for (q = 0; q < vfx_list.size(); q++)
             if (vfx_list[q].kind == 3 && now - vfx_list[q].t0 < vfx_list[q].dur)
                 marker = true;
-        if (now - last < ((vsp_active(now) || vstair_busy(now) || vcut_busy(now) || vcam_busy(now) || vspr_busy()) ? 16u
+        if (now - last < ((vsp_active(now) || vstair_busy(now) || vcut_busy(now) || vcam_busy(now) || vspr_busy()
+                           || vfp_busy()) ? 16u
                           : marker ? 25u : vidle_interval)) /* s198, s216, s223, s236: 60 fps */
             return;
     }
@@ -17215,6 +17287,10 @@ vselftest(void)
             vtwp_probe_t = SDL_GetTicks(), vtwp_probe_n = 0;
         if (getenv("VULTURE_SELFTEST_SEAMS")) /* probe: s251 the floor's seams, tilted and turned */
             vseam_probe_t = SDL_GetTicks(), vseam_probe_n = 0;
+        if (getenv("VULTURE_SELFTEST_FPV")) /* probe: s253 the first-person view */
+            vfp_probe_t = SDL_GetTicks();
+        if (getenv("VULTURE_SELFTEST_PANDIR")) /* probe: s254 a middle drag's way, turned */
+            vpdir_probe_t = SDL_GetTicks();
         if (getenv("VULTURE_SELFTEST_RIMITEMS")) { /* probe: s240 things on the floor round you, for their rims */
             static const short ot[6] = { LONG_SWORD, POT_HEALING, LARGE_BOX, GOLD_PIECE, SMALL_SHIELD, WAN_STRIKING };
             static const signed char od[6][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { -1, 1 }, { 1, 1 }, { 0, 1 } };
@@ -20329,6 +20405,7 @@ vcontrols_page(void)
         "  F9\tlighting: full / flat / off",
         "  F7\twall height",
         "  F8\tzoomed-out view",
+        "  F10\tthe first-person view (top left): on / off",
         "  F11\tphoto mode (the map without the interface)",
         "  F12\tscreenshot",
         "  Ctrl+Shift+O\tinterface options",
@@ -23143,6 +23220,865 @@ vtw_strays_draw(mapdata *md, int cx, int cy, int vx, int vy)
     }
 }
 
+/*
+ * IMPLEMENTATION_LOG s253: a first-person view in the top-left corner.  The
+ * user: "add a first person view in the top left".  The dungeon from the
+ * hero's eyes, looking the way they last moved (turning there over a moment
+ * and gliding with each step): a grid raycaster in the old dungeon
+ * crawlers' manner, drawn on the CPU into a panel under the time label.
+ * Walls are their own stone - each wall style's south face sheared flat,
+ * the style the map gives that wall seen from that side (get_wall_decor) -
+ * closed doors the door's art, the unknown past what you have seen dark
+ * rock, floors the floor art (its diamond unfolded onto the square, as the
+ * view is turned), a dark rock ceiling; the creatures, things and standing
+ * furniture the map shows stand as cut-outs.  It reads the map as the hero
+ * knows it (no square they have not seen, no secret door), lit by the
+ * light grid (vl_*: torches, your own light, the fog of war) and fading
+ * with distance.  F10 shows / hides it (kept in fpview.txt).
+ */
+#define VFP_W 420
+#define VFP_H 236
+#define VFP_HOR 0.46f            /* the horizon, down the panel */
+#define VFP_WALLH 1.25f          /* a wall's height (a square is 1 across) */
+#define VFP_EYE 0.55f            /* the eye's */
+#define VFP_TANF 0.70f           /* tan of half the field of view (70 degrees across) */
+#define VFP_FAR 15.0f            /* squares: past this, the dark */
+#define VFP_ART (1.25f / 77.0f)  /* world units a px of the art (a wall face's 77 px: its height) */
+#define VFP_PI 3.14159265358979
+
+static bool vfp_on = true, vfp_loaded = false, vfp_faced = false;
+static bool vfp_dirty = true;      /* the map changed since the panel was drawn (map_update) */
+static Uint32 vfp_drawn = 0;       /* when it was last drawn */
+static int vfp_drawn_key = -1;     /* what it was drawn for (view turned, blind...) */
+static double vfp_x = -1.0, vfp_y = -1.0, vfp_ang = 0.0, vfp_tang = 0.0;
+static int vfp_lev = -1;
+static Uint32 vfp_last = 0;
+static SDL_Surface *vfp_surf = NULL;
+static SDL_Rect vfp_rect = { 0, 0, 0, 0 };
+static float vfp_zb[VFP_W];
+static signed char vfp_cell[ROWNO][COLNO];  /* 0 open, 1 a wall, 2 the unknown, 3 a closed door */
+static SDL_Surface *vfp_fs[ROWNO][COLNO][4]; /* an open square's floor art at 1, 1/2, 1/4, 1/8, or NULL */
+static std::map<int, SDL_Surface *> vfp_mips; /* (tile, size) -> a floor's art halved, kept */
+static std::vector<SDL_Surface *> vfp_fmip;   /* by tile x 4: the same, found at once (NULL: not yet) */
+static float vfp_lt[ROWNO][COLNO][3];       /* the light it is lit by (1: a lit room in sight) */
+static short vfp_wst[ROWNO][COLNO][4];      /* the style a wall shows toward each side (-2: not yet) */
+static std::map<int, SDL_Surface *> vfp_art; /* tile -> its art as ARGB */
+static SDL_Surface *vfp_wtex[V_WALL_STYLE_MAX]; /* the wall styles' south faces, sheared flat */
+static SDL_Surface *vfp_dtex = NULL;            /* a closed door, sheared flat */
+static SDL_Surface *vfp_rtex = NULL;            /* the rock: a dark grain */
+
+static std::string
+vfp_path(void)
+{
+    const char *la = getenv("LOCALAPPDATA");
+    char buf[700];
+
+    snprintf(buf, sizeof buf, "%s\\NetHack\\5.0\\fpview.txt", la ? la : ".");
+    return buf;
+}
+
+static void
+vfp_load(void)
+{
+    FILE *f;
+    int v;
+
+    vfp_loaded = true;
+    if (getenv("VULTURE_SELFTEST") || !(f = fopen(vfp_path().c_str(), "r")))
+        return;
+    if (fscanf(f, "on %d", &v) == 1)
+        vfp_on = v != 0;
+    fclose(f);
+}
+
+static void
+vfp_save(void)
+{
+    FILE *f;
+
+    if (getenv("VULTURE_SELFTEST") || !(f = fopen(vfp_path().c_str(), "w")))
+        return;
+    fprintf(f, "on %d\n", vfp_on ? 1 : 0);
+    fclose(f);
+}
+
+static double
+vfp_wrap(double a)
+{
+    while (a > VFP_PI)
+        a -= 2.0 * VFP_PI;
+    while (a < -VFP_PI)
+        a += 2.0 * VFP_PI;
+    return a;
+}
+
+/* still turning or gliding: the idle loop keeps drawing at 60 fps */
+static bool
+vfp_busy(void)
+{
+    return vfp_on && u.ux && vfp_x >= 0.0
+           && (fabs(vfp_wrap(vfp_tang - vfp_ang)) > 0.004 || fabs(vfp_x - (u.ux + 0.5)) > 0.004
+               || fabs(vfp_y - (u.uy + 0.5)) > 0.004);
+}
+
+static bool
+vfp_hit(int mx, int my)
+{
+    return vfp_on && vfp_rect.w && mx >= vfp_rect.x - 3 && mx < vfp_rect.x + vfp_rect.w + 3 && my >= vfp_rect.y - 3
+           && my < vfp_rect.y + vfp_rect.h + 3;
+}
+
+/* every clear pixel of c the colour of the nearest solid ones, opaque: an
+   unfolded diamond's corners show the art, not black */
+static void
+vfp_fill(SDL_Surface *c)
+{
+    int w = c->w, h = c->h, x, y, pass, left = 1;
+    std::vector<unsigned char> has((size_t) w * h);
+    Uint32 *px;
+
+    if (SDL_LockSurface(c) != 0)
+        return;
+    px = (Uint32 *) c->pixels;
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            has[(size_t) y * w + x] = (px[(size_t) y * (c->pitch / 4) + x] >> 24) > 128;
+    for (pass = 0; pass < 200 && left; pass++) {
+        std::vector<unsigned char> now = has;
+
+        left = 0;
+        for (y = 0; y < h; y++)
+            for (x = 0; x < w; x++) {
+                unsigned R = 0, G = 0, B = 0, n = 0;
+                int dx, dy;
+
+                if (has[(size_t) y * w + x])
+                    continue;
+                for (dy = -1; dy <= 1; dy++)
+                    for (dx = -1; dx <= 1; dx++) {
+                        int xx = x + dx, yy = y + dy;
+                        Uint32 q;
+
+                        if ((!dx && !dy) || xx < 0 || yy < 0 || xx >= w || yy >= h || !has[(size_t) yy * w + xx])
+                            continue;
+                        q = px[(size_t) yy * (c->pitch / 4) + xx];
+                        R += (q >> 16) & 255, G += (q >> 8) & 255, B += q & 255, n++;
+                    }
+                if (n) {
+                    px[(size_t) y * (c->pitch / 4) + x] = 0xFF000000u | (R / n) << 16 | (G / n) << 8 | (B / n);
+                    now[(size_t) y * w + x] = 1;
+                } else
+                    left = 1;
+            }
+        has.swap(now);
+    }
+    for (y = 0; y < h; y++)
+        for (x = 0; x < w; x++)
+            px[(size_t) y * (c->pitch / 4) + x] |= 0xFF000000u;
+    SDL_UnlockSurface(c);
+}
+
+/* a tile's art as ARGB (kept); flat: a floor's, its corners filled */
+static SDL_Surface *
+vfp_argb(int tile, bool flat)
+{
+    std::map<int, SDL_Surface *>::iterator it;
+    int key = flat ? -1 - tile : tile;
+    vulture_tile *vt;
+    SDL_Surface *c;
+
+    if (tile < 0)
+        return NULL;
+    if ((it = vfp_art.find(key)) != vfp_art.end())
+        return it->second;
+    vt = vulture_get_tile(tile);
+    c = vt && vt->graphic ? SDL_ConvertSurfaceFormat(vt->graphic, SDL_PIXELFORMAT_ARGB8888, 0) : NULL;
+    if (c && flat)
+        vfp_fill(c);
+    vfp_art[key] = c;
+    return c;
+}
+
+static inline Uint32
+vfp_px(SDL_Surface *s, int x, int y)
+{
+    x = x < 0 ? 0 : x >= s->w ? s->w - 1 : x;
+    y = y < 0 ? 0 : y >= s->h ? s->h - 1 : y;
+    return ((const Uint32 *) ((const Uint8 *) s->pixels + (size_t) y * s->pitch))[x];
+}
+
+/* s at (u, v) in its px (their middles at .5), blended between the four nearest */
+static inline Uint32
+vfp_bilerp(SDL_Surface *s, float u, float v)
+{
+    float a = u - 0.5f, b = v - 0.5f;
+    int x0 = (int) floorf(a), y0 = (int) floorf(b), fx = (int) ((a - x0) * 256.0f), fy = (int) ((b - y0) * 256.0f);
+    Uint32 p00 = vfp_px(s, x0, y0), p10 = vfp_px(s, x0 + 1, y0), p01 = vfp_px(s, x0, y0 + 1), p11 = vfp_px(s, x0 + 1, y0 + 1);
+    Uint32 out = 0xFF000000u;
+    int sh;
+
+    for (sh = 0; sh <= 16; sh += 8) {
+        unsigned top = ((p00 >> sh) & 255) * (unsigned) (256 - fx) + ((p10 >> sh) & 255) * (unsigned) fx;
+        unsigned bot = ((p01 >> sh) & 255) * (unsigned) (256 - fx) + ((p11 >> sh) & 255) * (unsigned) fx;
+
+        out |= ((top * (unsigned) (256 - fy) + bot * (unsigned) fy) >> 16) << sh;
+    }
+    return out;
+}
+
+/* a floor's art halved `level` times (box-averaged), kept */
+static SDL_Surface *
+vfp_mip(int tile, int level)
+{
+    std::map<int, SDL_Surface *>::iterator it;
+    SDL_Surface *src, *d;
+    int key = tile * 4 + level, x, y, k;
+
+    if (level <= 0)
+        return vfp_argb(tile, true);
+    if ((it = vfp_mips.find(key)) != vfp_mips.end())
+        return it->second;
+    src = vfp_mip(tile, level - 1);
+    d = src ? SDL_CreateRGBSurfaceWithFormat(0, (src->w + 1) / 2, (src->h + 1) / 2, 32, SDL_PIXELFORMAT_ARGB8888)
+            : NULL;
+    if (d)
+        for (y = 0; y < d->h; y++)
+            for (x = 0; x < d->w; x++) {
+                unsigned R = 0, G = 0, B = 0;
+
+                for (k = 0; k < 4; k++) {
+                    Uint32 p = vfp_px(src, 2 * x + (k & 1), 2 * y + (k >> 1));
+
+                    R += (p >> 16) & 255, G += (p >> 8) & 255, B += p & 255;
+                }
+                ((Uint32 *) ((Uint8 *) d->pixels + (size_t) y * d->pitch))[x] =
+                    0xFF000000u | (R / 4) << 16 | (G / 4) << 8 | (B / 4);
+            }
+    vfp_mips[key] = d;
+    return d;
+}
+
+/* before a frame (never in one: its art is in use): the caches let go when
+   a long game has filled them */
+static void
+vfp_trim(void)
+{
+    std::map<int, SDL_Surface *>::iterator it;
+
+    if (vfp_art.size() + vfp_mips.size() < 1500)
+        return;
+    for (it = vfp_art.begin(); it != vfp_art.end(); ++it)
+        if (it->second)
+            SDL_FreeSurface(it->second);
+    for (it = vfp_mips.begin(); it != vfp_mips.end(); ++it)
+        if (it->second)
+            SDL_FreeSurface(it->second);
+    vfp_art.clear(), vfp_mips.clear(), vfp_fmip.clear();
+}
+
+/* a floor's art at size lv (1, 1/2, 1/4, 1/8), found by its tile */
+static SDL_Surface *
+vfp_floor_at(int tile, int lv)
+{
+    size_t k;
+
+    if (tile < 0 || tile >= GAMETILECOUNT)
+        return NULL;
+    if (vfp_fmip.empty())
+        vfp_fmip.assign((size_t) GAMETILECOUNT * 4, (SDL_Surface *) NULL);
+    k = (size_t) tile * 4 + lv;
+    if (!vfp_fmip[k])
+        vfp_fmip[k] = vfp_mip(tile, lv);
+    return vfp_fmip[k];
+}
+
+/* a tile's art at s x (2: its HD art, where there is some - the caller frees
+   it then; 1: the kept 1x copy) */
+static SDL_Surface *
+vfp_art_at(int tile, int *s, bool *owned)
+{
+    vulture_tile *vt = vulture_get_tile(tile);
+    SDL_Surface *hd;
+
+    *s = 1, *owned = false;
+    if (vt && vt->graphic && vulture_gpumap_hd_ok() && (hd = vulture_gpu_hd_surface(vt->graphic)) != NULL) {
+        *s = 2, *owned = true;
+        return hd;
+    }
+    return vfp_argb(tile, false);
+}
+
+/* a wall style's south face sheared flat: 56 along the wall, 77 down it (x2 from the HD art) */
+static SDL_Surface *
+vfp_wall_tex(int style)
+{
+    SDL_Surface *src, *t;
+    bool owned;
+    int x, y, s;
+
+    style = style < 0 || style >= V_WALL_STYLE_MAX ? V_WALL_BRICK : style;
+    if (vfp_wtex[style])
+        return vfp_wtex[style];
+    if (!(src = vfp_art_at(walls_full[style].south, &s, &owned)))
+        return NULL;
+    if ((t = SDL_CreateRGBSurfaceWithFormat(0, 56 * s, 77 * s, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
+        for (y = 0; y < 77 * s; y++)
+            for (x = 0; x < 56 * s; x++) {
+                int sx = s + x, sy = y + (22 * x + 27) / 55, k;
+                Uint32 p = vfp_px(src, sx, sy);
+
+                for (k = 1; (p >> 24) < 128 && k < 4 * s; k++) /* its anti-aliased edge: the stone just in */
+                    p = vfp_px(src, sx, y < 38 * s ? sy + k : sy - k);
+                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] = p | 0xFF000000u;
+            }
+    if (owned)
+        SDL_FreeSurface(src);
+    vfp_wtex[style] = t;
+    return t;
+}
+
+/* a closed door sheared flat, the wall's stone round its arch (x2 from the HD art) */
+static SDL_Surface *
+vfp_door_tex(void)
+{
+    SDL_Surface *src, *wt, *t;
+    bool owned;
+    int x, y, s;
+
+    if (vfp_dtex)
+        return vfp_dtex;
+    if (!(wt = vfp_wall_tex(V_WALL_BRICK)) || !(src = vfp_art_at(V_MISC_VDOOR_WOOD_CLOSED, &s, &owned)))
+        return NULL;
+    if ((t = SDL_CreateRGBSurfaceWithFormat(0, src->w, 92 * s, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
+        for (y = 0; y < 92 * s; y++)
+            for (x = 0; x < src->w; x++) {
+                int sy = y - s - (int) (0.393 * (x - 10 * s) + 0.5);
+                Uint32 p = sy >= 0 && sy < src->h ? vfp_px(src, x, sy) : 0;
+
+                if ((p >> 24) < 128)
+                    p = vfp_px(wt, x * wt->w / src->w, y * wt->h / (92 * s));
+                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] = p | 0xFF000000u;
+            }
+    if (owned)
+        SDL_FreeSurface(src);
+    vfp_dtex = t;
+    return t;
+}
+
+/* the rock: the tops' dark grain, unfolded flat (64 x 64) */
+static SDL_Surface *
+vfp_rock_tex(void)
+{
+    SDL_Surface *g, *src, *t;
+    int x, y;
+
+    if (vfp_rtex)
+        return vfp_rtex;
+    if (!(g = vrock_cap(0, false, false)) || !(src = SDL_ConvertSurfaceFormat(g, SDL_PIXELFORMAT_ARGB8888, 0)))
+        return NULL;
+    vfp_fill(src);
+    if ((t = SDL_CreateRGBSurfaceWithFormat(0, 64, 64, 32, SDL_PIXELFORMAT_ARGB8888)) != NULL)
+        for (y = 0; y < 64; y++)
+            for (x = 0; x < 64; x++) {
+                float a = (x + 0.5f) / 64.0f - 0.5f, b = (y + 0.5f) / 64.0f - 0.5f;
+
+                ((Uint32 *) ((Uint8 *) t->pixels + (size_t) y * t->pitch))[x] =
+                    vfp_px(src, (int) (56.0f + 56.0f * (a - b)), (int) (22.0f + 22.0f * (a + b))) | 0xFF000000u;
+            }
+    SDL_FreeSurface(src);
+    vfp_rtex = t;
+    return t;
+}
+
+static inline Uint32
+vfp_shade(Uint32 p, int lr, int lg, int lb)
+{
+    unsigned r = (((p >> 16) & 255) * (unsigned) lr) >> 8, g = (((p >> 8) & 255) * (unsigned) lg) >> 8,
+             b = ((p & 255) * (unsigned) lb) >> 8;
+
+    return 0xFF000000u | (r > 255 ? 255 : r) << 16 | (g > 255 ? 255 : g) << 8 | (b > 255 ? 255 : b);
+}
+
+/* how much of a square's light reaches the eye from d squares away (x256) */
+static inline int
+vfp_fog(float d)
+{
+    float f = 1.0f / (1.0f + 0.09f * d);
+
+    if (d > VFP_FAR - 4.0f)
+        f *= d >= VFP_FAR ? 0.0f : (VFP_FAR - d) / 4.0f;
+    return (int) (f * 256.0f);
+}
+
+struct vfp_spr_t {
+    float depth, lat;
+    int tile, cx, cy;
+};
+
+static bool
+vfp_spr_far(const vfp_spr_t &a, const vfp_spr_t &b)
+{
+    return a.depth > b.depth;
+}
+
+void
+levelwin::draw_fpview(void)
+{
+    const int W = VFP_W, H = VFP_H, hor = (int) (VFP_H * VFP_HOR);
+    const float focal = (VFP_W * 0.5f) / VFP_TANF;
+    Uint32 now = SDL_GetTicks(), *pix;
+    double dt;
+    float dx, dy, plx, ply, ka, kb, la, lb, ex, ey;
+    int x, y, c, pitch, rot, lev, lv;
+    SDL_Surface *rt;
+    std::vector<vfp_spr_t> spr;
+
+    if (!vfp_loaded)
+        vfp_load();
+    if (!vfp_on || !u.ux || !vulture_screen || this->w < 640 || this->h < 400) {
+        vfp_rect.w = 0;
+        return;
+    }
+    if (!vfp_surf && !(vfp_surf = SDL_CreateRGBSurfaceWithFormat(0, W, H, 32, SDL_PIXELFORMAT_ARGB8888)))
+        return;
+    { /* nothing it shows changed (not turning or gliding, the map the same, its torches'
+         flicker under 150 ms old): the panel as it was - it costs a few ms to draw */
+        int key = vulture_view_rot * 8 + (Blind ? 1 : 0) + (u.uswallow ? 2 : 0) + (Underwater ? 4 : 0);
+
+        if (!vfp_dirty && !vfp_busy() && key == vfp_drawn_key && now - vfp_drawn < 150 && vfp_x >= 0.0
+            && (int) ledger_no(&u.uz) == vfp_lev) {
+            vfp_last = now;
+            goto shown;
+        }
+        vfp_drawn_key = key;
+    }
+    vfp_dirty = false, vfp_drawn = now;
+    vfp_trim();
+    rt = vfp_rock_tex();
+
+    /* where you look from and which way: the way you last moved, eased */
+    dt = vfp_last ? (now - vfp_last) / 1000.0 : 0.016;
+    dt = dt < 0.0 ? 0.0 : dt > 0.1 ? 0.1 : dt;
+    vfp_last = now;
+    if (u.dx || u.dy) {
+        vfp_tang = atan2((double) u.dy, (double) u.dx);
+        if (!vfp_faced)
+            vfp_ang = vfp_tang;
+        vfp_faced = true;
+    } else if (!vfp_faced) { /* not moved yet: up the screen, as the map shows it */
+        int mx, my;
+
+        v_rot(-1, -1, vulture_view_rot, &mx, &my);
+        vfp_ang = vfp_tang = atan2((double) my, (double) mx);
+    }
+    vfp_ang = vfp_wrap(vfp_ang + vfp_wrap(vfp_tang - vfp_ang) * (1.0 - exp(-dt / 0.09)));
+    lev = (int) ledger_no(&u.uz);
+    if (vfp_x < 0.0 || lev != vfp_lev || fabs(vfp_x - (u.ux + 0.5)) + fabs(vfp_y - (u.uy + 0.5)) > 2.6)
+        vfp_x = u.ux + 0.5, vfp_y = u.uy + 0.5;
+    else {
+        double k = 1.0 - exp(-dt / 0.06);
+
+        vfp_x += (u.ux + 0.5 - vfp_x) * k, vfp_y += (u.uy + 0.5 - vfp_y) * k;
+    }
+    vfp_lev = lev;
+    dx = (float) cos(vfp_ang), dy = (float) sin(vfp_ang);
+    plx = -dy * VFP_TANF, ply = dx * VFP_TANF; /* to the right of the view, scaled to its edge */
+
+    /* the map as you know it, round you (the view reaches 15): open / wall / unknown /
+       a closed door; its floors; its light.  Past the window: unknown */
+    {
+        int wx0 = u.ux - 17, wx1 = u.ux + 17, wy0 = u.uy - 17, wy1 = u.uy + 17;
+
+        for (y = 0; y < ROWNO; y++)
+            for (x = 1; x < COLNO; x++)
+                if (x < wx0 || x > wx1 || y < wy0 || y > wy1)
+                    vfp_cell[y][x] = 2;
+    }
+    for (y = (u.uy - 17 < 0 ? 0 : u.uy - 17); y < ROWNO && y <= u.uy + 17; y++)
+        for (x = (u.ux - 17 < 1 ? 1 : u.ux - 17); x < COLNO && x <= u.ux + 17; x++) {
+            int back = map_data->get_glyph(MAP_BACK, x, y), furn = map_data->get_glyph(MAP_FURNITURE, x, y);
+            signed char cl;
+
+            vfp_fs[y][x][0] = vfp_fs[y][x][1] = vfp_fs[y][x][2] = vfp_fs[y][x][3] = NULL;
+            vfp_wst[y][x][0] = vfp_wst[y][x][1] = vfp_wst[y][x][2] = vfp_wst[y][x][3] = -2;
+            if (back == V_TILE_WALL_GENERIC)
+                cl = 1;
+            else if (furn == V_MISC_VDOOR_WOOD_CLOSED || furn == V_MISC_HDOOR_WOOD_CLOSED)
+                cl = 3;
+            else if (back == V_TILE_NONE || back == V_MISC_UNMAPPED_AREA)
+                cl = 2;
+            else
+                cl = 0;
+            vfp_cell[y][x] = cl;
+            if (!cl) {
+                int ft = back >= V_TILE_FLOOR_COBBLESTONE && back <= V_TILE_FLOOR_DARK ? get_floor_tile(back, y, x) : back;
+
+                for (lv = 0; lv < 4; lv++)
+                    vfp_fs[y][x][lv] = vfp_floor_at(ft, lv);
+            }
+            if (vl_on) {
+                vfp_lt[y][x][0] = vl_R[y][x] / VL_LIT, vfp_lt[y][x][1] = vl_G[y][x] / VL_LIT;
+                vfp_lt[y][x][2] = vl_B[y][x] / VL_LIT;
+            } else {
+                float l = cansee(x, y) ? (levl[x][y].lit ? 1.0f : 0.45f) : cl == 2 ? 0.0f : 0.32f;
+
+                vfp_lt[y][x][0] = vfp_lt[y][x][1] = vfp_lt[y][x][2] = l;
+            }
+            for (c = 0; c < 3; c++) /* past a lit room's light the art washes out: held a little over it */
+                vfp_lt[y][x][c] = vfp_lt[y][x][c] > 1.15f ? 1.15f : vfp_lt[y][x][c] < 0.0f ? 0.0f : vfp_lt[y][x][c];
+        }
+
+    /* the eye stands at the back of your square (a wall in front is near a square off, not
+       half of one), never in a wall: pulled in if the square behind is one mid-glide */
+    {
+        float back = 0.40f;
+
+        for (;;) {
+            int cx = (int) floorf((float) vfp_x - back * dx), cy = (int) floorf((float) vfp_y - back * dy);
+
+            if (back <= 0.0f || (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && !vfp_cell[cy][cx]))
+                break;
+            back -= 0.1f;
+        }
+        back = back < 0.0f ? 0.0f : back;
+        ex = (float) vfp_x - back * dx, ey = (float) vfp_y - back * dy;
+    }
+
+    /* a floor square's local point (a, b) (map, from its middle) as its art's: the
+       diamond's across (u) and down (v), -1..1, the art laid as the view is turned */
+    rot = (4 - vulture_view_rot) & 3;
+    {
+        static const float ra[4][4] = { { 1, 0, 0, 1 }, { 0, -1, 1, 0 }, { -1, 0, 0, -1 }, { 0, 1, -1, 0 } };
+        const float *m = ra[rot]; /* (a, b) -> (a', b') = (m0 a + m1 b, m2 a + m3 b) */
+
+        ka = m[0] - m[2], kb = m[1] - m[3]; /* u = a' - b' */
+        la = m[0] + m[2], lb = m[1] + m[3]; /* v = a' + b' */
+    }
+
+    SDL_LockSurface(vfp_surf);
+    pix = (Uint32 *) vfp_surf->pixels;
+    pitch = vfp_surf->pitch / 4;
+
+    /* floor and ceiling, a row at a time; far floors from the art halved (no shimmer),
+       near ones blended (no blocks) */
+    for (y = 0; y < H; y++) {
+        Uint32 *row = pix + (size_t) y * pitch;
+        bool fl = y >= hor;
+        float p = fl ? (y - hor + 0.5f) : (hor - y - 0.5f), hh = fl ? VFP_EYE : VFP_WALLH - VFP_EYE, rd, fx, fy, sx, sy, fp;
+        int fog, flv;
+        bool smooth;
+
+        if (p < 0.5f)
+            p = 0.5f;
+        rd = hh * focal / p;
+        if (rd >= VFP_FAR) {
+            for (c = 0; c < W; c++)
+                row[c] = 0xFF000000u;
+            continue;
+        }
+        fog = vfp_fog(rd);
+        fp = sqrtf((rd * 2.0f * VFP_TANF / W) * (rd * rd / (hh * focal))) * 40.0f; /* art px a screen px covers */
+        flv = fp < 1.5f ? 0 : fp < 3.0f ? 1 : fp < 6.0f ? 2 : 3;
+        smooth = fp < 0.7f;
+        fx = ex + rd * (dx - plx), fy = ey + rd * (dy - ply);
+        sx = rd * 2.0f * plx / W, sy = rd * 2.0f * ply / W;
+        for (c = 0; c < W; c++, fx += sx, fy += sy) {
+            int cx = (int) (fx + 64.0f) - 64, cy = (int) (fy + 64.0f) - 64;
+            Uint32 out = 0xFF000000u;
+
+            if (cx >= 1 && cx < COLNO && cy >= 0 && cy < ROWNO && !vfp_cell[cy][cx]) {
+                float a = fx - cx - 0.5f, b = fy - cy - 0.5f;
+                const float *lt = vfp_lt[cy][cx];
+                Uint32 q = 0;
+                int k = fl ? fog : fog / 2; /* the ceiling dimmer */
+
+                if (!fl && lt[0] + lt[1] + lt[2] < 0.05f) { /* a ceiling in the dark: black */
+                    row[c] = out;
+                    continue;
+                }
+
+                if (fl && vfp_fs[cy][cx][flv]) {
+                    SDL_Surface *fs = vfp_fs[cy][cx][flv];
+                    float uu = fs->w * 0.5f + (ka * a + kb * b) * (fs->w * 0.5f + 1.5f / (1 << flv));
+                    float vv = fs->h * 0.5f + (la * a + lb * b) * (fs->h * 0.5f);
+
+                    q = smooth ? vfp_bilerp(fs, uu, vv) : vfp_px(fs, (int) uu, (int) vv);
+                } else if (!fl && rt)
+                    q = vfp_px(rt, (int) ((a + 0.5f) * 64.0f), (int) ((b + 0.5f) * 64.0f));
+                if (q)
+                    out = vfp_shade(q, (int) (lt[0] * k), (int) (lt[1] * k), (int) (lt[2] * k));
+            }
+            row[c] = out;
+        }
+    }
+
+    /* walls, a column at a time */
+    for (c = 0; c < W; c++) {
+        float k = 2.0f * (c + 0.5f) / W - 1.0f, rdx = dx + plx * k, rdy = dy + ply * k;
+        int mx = (int) floorf(ex), my = (int) floorf(ey), pmx = mx, pmy = my, stx, sty, side = 0, hit = 0, n;
+        float ddx = fabsf(rdx) < 1e-6f ? 1e6f : fabsf(1.0f / rdx), ddy = fabsf(rdy) < 1e-6f ? 1e6f : fabsf(1.0f / rdy);
+        float sdx, sdy, perp, wx, top, bot, tuf;
+        SDL_Surface *tx;
+        const float *lt;
+        int fog, y0, y1, l0, l1, l2;
+
+        stx = rdx < 0 ? -1 : 1, sty = rdy < 0 ? -1 : 1;
+        sdx = (rdx < 0 ? ex - mx : mx + 1.0f - ex) * ddx;
+        sdy = (rdy < 0 ? ey - my : my + 1.0f - ey) * ddy;
+        for (n = 0; n < 64; n++) {
+            pmx = mx, pmy = my;
+            if (sdx < sdy)
+                sdx += ddx, mx += stx, side = 0;
+            else
+                sdy += ddy, my += sty, side = 1;
+            if (mx < 1 || mx >= COLNO || my < 0 || my >= ROWNO) {
+                hit = 2;
+                break;
+            }
+            if (vfp_cell[my][mx]) {
+                hit = vfp_cell[my][mx];
+                break;
+            }
+        }
+        vfp_zb[c] = 1e9f;
+        if (!hit)
+            continue;
+        perp = side == 0 ? sdx - ddx : sdy - ddy;
+        perp = perp < 0.05f ? 0.05f : perp;
+        vfp_zb[c] = perp;
+        if (perp >= VFP_FAR)
+            continue;
+        wx = side == 0 ? ey + perp * rdy : ex + perp * rdx;
+        wx -= floorf(wx);
+        if ((side == 0 && rdx < 0) || (side == 1 && rdy > 0)) /* read the face left to right */
+            wx = 1.0f - wx;
+        if (hit == 1 && mx >= 1 && mx < COLNO && my >= 0 && my < ROWNO) {
+            int sd = side == 0 ? (stx > 0 ? 0 : 2) : (sty > 0 ? 1 : 3); /* hit from its west, north, east, south */
+
+            if (vfp_wst[my][mx][sd] == -2) { /* the style the map gives it, seen from the square in front */
+                int fbg = map_data->get_glyph(MAP_BACK, pmx, pmy), bg0 = fbg, fx2 = pmx, fy2 = pmy, k2;
+
+                if (fbg != V_TILE_FLOOR_COBBLESTONE && fbg != V_MISC_FLOOR_NOT_VISIBLE)
+                    for (k2 = 0; k2 < 8; k2++) {
+                        static const int ndx[8] = { -1, 0, 1, 0, -1, 1, 1, -1 }, ndy[8] = { 0, -1, 0, 1, -1, -1, 1, 1 };
+                        int ox = mx + ndx[k2], oy = my + ndy[k2], b2;
+
+                        if (ox < 0 || ox >= COLNO || oy < 0 || oy >= ROWNO)
+                            continue;
+                        b2 = map_data->get_glyph(MAP_BACK, ox, oy);
+                        if (b2 == V_TILE_FLOOR_COBBLESTONE || b2 == V_MISC_FLOOR_NOT_VISIBLE) {
+                            fbg = b2, fx2 = ox, fy2 = oy;
+                            break;
+                        }
+                    }
+                k2 = get_wall_decor(fbg, my, mx, fy2, fx2);
+                if (bg0 != V_TILE_FLOOR_COBBLESTONE && bg0 != V_MISC_FLOOR_NOT_VISIBLE && k2 > V_WALL_BRICK
+                    && k2 <= V_WALL_BRICK + 4) /* s232: a jamb is the plain wall */
+                    k2 = V_WALL_BRICK;
+                vfp_wst[my][mx][sd] = (short) k2;
+            }
+            tx = vfp_wall_tex(vfp_wst[my][mx][sd]);
+        } else if (hit == 3)
+            tx = vfp_door_tex();
+        else
+            tx = rt;
+        if (!tx)
+            continue;
+        tuf = wx * tx->w;
+        top = hor - (VFP_WALLH - VFP_EYE) * focal / perp, bot = hor + VFP_EYE * focal / perp;
+        y0 = (int) ceilf(top - 0.5f), y1 = (int) ceilf(bot - 0.5f);
+        y0 = y0 < 0 ? 0 : y0, y1 = y1 > H ? H : y1;
+        lt = vfp_lt[pmy][pmx];
+        fog = vfp_fog(perp) * (side ? 210 : 256) / 256 * (hit == 2 ? 150 : 256) / 256; /* faces across, darker; rock dark */
+        l0 = (int) (lt[0] * fog), l1 = (int) (lt[1] * fog), l2 = (int) (lt[2] * fog);
+        if (bot - top > tx->h * 1.2f) /* magnified: blended */
+            for (y = y0; y < y1; y++) {
+                float tv = (y + 0.5f - top) / (bot - top) * tx->h;
+
+                pix[(size_t) y * pitch + c] = vfp_shade(vfp_bilerp(tx, tuf, tv), l0, l1, l2);
+            }
+        else {
+            int tu = (int) tuf;
+            float tvs = tx->h / (bot - top), tv = (y0 + 0.5f - top) * tvs;
+
+            for (y = y0; y < y1; y++, tv += tvs)
+                pix[(size_t) y * pitch + c] = vfp_shade(vfp_px(tx, tu, (int) tv), l0, l1, l2);
+        }
+    }
+
+    /* what stands on the squares in sight of the view: far to near, behind the walls in front */
+    for (y = (int) ey - 14; y <= (int) ey + 14; y++)
+        for (x = (int) ex - 14; x <= (int) ex + 14; x++) {
+            int what[3], q;
+
+            if (x < 1 || x >= COLNO || y < 0 || y >= ROWNO || vfp_cell[y][x] || u_at(x, y)) /* yours: at your feet */
+                continue;
+            what[0] = map_data->get_glyph(MAP_FURNITURE, x, y);
+            what[1] = map_data->get_glyph(MAP_OBJ, x, y);
+            what[2] = map_data->get_glyph(MAP_MON, x, y);
+            if (what[0] != V_TILE_NONE && !vfurn_stands(what[0]))
+                what[0] = V_TILE_NONE;
+            for (q = 0; q < 3; q++) {
+                vfp_spr_t s;
+                float rx = x + 0.5f - ex, ry = y + 0.5f - ey;
+
+                if (what[q] == V_TILE_NONE || what[q] < 0)
+                    continue;
+                s.depth = rx * dx + ry * dy + 0.002f * (2 - q); /* on one square: furniture, things, then who */
+                s.lat = rx * -dy + ry * dx;
+                if (s.depth < 0.3f || s.depth > VFP_FAR || fabsf(s.lat) > s.depth * VFP_TANF + 1.0f)
+                    continue;
+                s.tile = what[q], s.cx = x, s.cy = y;
+                spr.push_back(s);
+            }
+        }
+    std::sort(spr.begin(), spr.end(), vfp_spr_far);
+    for (size_t q = 0; q < spr.size(); q++) {
+        const vfp_spr_t &s = spr[q];
+        SDL_Surface *art = vfp_argb(s.tile, false);
+        vulture_tile *vt = vulture_get_tile(s.tile);
+        float sc, sxc, fy0, x0, top;
+        int c0, c1, fog, l0, l1, l2;
+        const float *lt;
+
+        if (!art || !vt)
+            continue;
+        sc = VFP_ART * focal / s.depth;
+        sxc = W * 0.5f + s.lat / s.depth * focal;
+        fy0 = hor + VFP_EYE * focal / s.depth; /* the floor under it */
+        x0 = sxc + vt->xmod * sc;
+        top = fy0 + vt->ymod * sc;
+        c0 = (int) ceilf(x0 - 0.5f), c1 = (int) ceilf(x0 + art->w * sc - 0.5f);
+        c0 = c0 < 0 ? 0 : c0, c1 = c1 > W ? W : c1;
+        lt = vfp_lt[s.cy][s.cx];
+        fog = vfp_fog(s.depth);
+        l0 = (int) ((lt[0] > 0.3f ? lt[0] : 0.3f) * fog), l1 = (int) ((lt[1] > 0.3f ? lt[1] : 0.3f) * fog);
+        l2 = (int) ((lt[2] > 0.3f ? lt[2] : 0.3f) * fog);
+        for (c = c0; c < c1; c++) {
+            int ax = (int) ((c + 0.5f - x0) / sc), r0, r1;
+
+            if (s.depth >= vfp_zb[c] || ax < 0 || ax >= art->w)
+                continue;
+            r0 = (int) ceilf(top - 0.5f), r1 = (int) ceilf(top + art->h * sc - 0.5f);
+            r0 = r0 < 0 ? 0 : r0, r1 = r1 > H ? H : r1;
+            for (y = r0; y < r1; y++) {
+                int ay = (int) ((y + 0.5f - top) / sc);
+                Uint32 p;
+
+                if (ay < 0 || ay >= art->h)
+                    continue;
+                p = ((const Uint32 *) ((const Uint8 *) art->pixels + (size_t) ay * art->pitch))[ax];
+                if ((p >> 24) > 128)
+                    pix[(size_t) y * pitch + c] = vfp_shade(p, l0, l1, l2);
+            }
+        }
+    }
+
+    if (Blind || u.uswallow || Underwater) { /* what the eyes get then */
+        for (y = 0; y < H; y++)
+            for (c = 0; c < W; c++) {
+                Uint32 *pp = pix + (size_t) y * pitch + c;
+
+                if (Blind)
+                    *pp = 0xFF000000u;
+                else if (u.uswallow)
+                    *pp = 0xFF000000u | (Uint32) (60 + (y * 30) / H) << 16 | 12u << 8 | 10u;
+                else
+                    *pp = vfp_shade(*pp, 110, 170, 255);
+            }
+    }
+    SDL_UnlockSurface(vfp_surf);
+
+shown:
+    /* the panel: under the time label, framed */
+    vfp_rect.x = 8, vfp_rect.y = vrt_rect.h ? vrt_rect.y + vrt_rect.h + 8 : 40, vfp_rect.w = W, vfp_rect.h = H;
+    vbox(vfp_rect.x - 3, vfp_rect.y - 3, W + 6, H + 6, 230);
+    {
+        SDL_Rect d = vfp_rect;
+
+        SDL_SetSurfaceBlendMode(vfp_surf, SDL_BLENDMODE_NONE);
+        SDL_BlitSurface(vfp_surf, NULL, vulture_screen, &d);
+    }
+    if (Blind)
+        vulture_put_text_shadow(V_FONT_SMALL, "You can't see.", vulture_screen, vfp_rect.x + 12,
+                                vfp_rect.y + H / 2 - 6, SDL_MapRGB(vulture_screen->format, 180, 180, 190),
+                                SDL_MapRGB(vulture_screen->format, 0, 0, 0));
+}
+
+/* probe: s253 - VULTURE_SELFTEST_FPV: the view facing each way, then from
+   three squares off looking back (vfp_probe_t is up by the idle loop) */
+static int vfp_probe_n = 0;
+
+static void
+vfp_probe_shot(const char *tag)
+{
+    const char *dir = getenv("VULTURE_SELFTEST");
+    char p[700];
+    SDL_Surface *o;
+
+    snprintf(p, sizeof p, "%s" "\\" "fpv_%s_full.bmp", dir, tag);
+    vulture_save_frame_bmp(p);
+    if (vfp_rect.w && (o = SDL_CreateRGBSurfaceWithFormat(0, vfp_rect.w, vfp_rect.h, 32, SDL_PIXELFORMAT_ARGB8888))) {
+        snprintf(p, sizeof p, "%s" "\\" "fpv_%s.bmp", dir, tag);
+        if (vulture_frame_to_surface(o, &vfp_rect))
+            SDL_SaveBMP(o, p);
+        SDL_FreeSurface(o);
+    }
+}
+
+static void
+vfp_probe_tick(Uint32 now)
+{
+    static const signed char fd[4][2] = { { 1, 0 }, { 0, 1 }, { -1, 0 }, { 0, -1 } };
+    static const char *const nm[4] = { "east", "south", "west", "north" };
+    int n = vfp_probe_n;
+    char tag[32];
+
+    if (now - vfp_probe_t < (n ? 500u : 2500u))
+        return;
+    vfp_probe_t = SDL_GetTicks();
+    vfp_probe_n++;
+    if (n < 4) { /* where you stand, each way */
+        u.dx = fd[n][0], u.dy = fd[n][1];
+        vfp_ang = vfp_tang = atan2((double) u.dy, (double) u.dx), vfp_faced = true;
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        vfp_probe_shot(nm[n]);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: at %d,%d facing %s\n", u.ux, u.uy, nm[n]);
+        return;
+    }
+    if (n == 4) { /* three squares off along the most open way */
+        int k, best = 0, bl = -1;
+
+        for (k = 0; k < 4; k++) {
+            int l = 0, x = u.ux + fd[k][0], y = u.uy + fd[k][1];
+
+            while (isok(x, y) && ACCESSIBLE(levl[x][y].typ) && !m_at(x, y) && l < 3)
+                l++, x += fd[k][0], y += fd[k][1];
+            if (l > bl)
+                bl = l, best = k;
+        }
+        if (bl > 0) {
+            teleds(u.ux + fd[best][0] * bl, u.uy + fd[best][1] * bl, TELEDS_NO_FLAGS);
+            vision_recalc(0);
+            flush_screen(1);
+        }
+        u.dx = -fd[best][0], u.dy = -fd[best][1]; /* looking back */
+        vfp_ang = vfp_tang = atan2((double) u.dy, (double) u.dx), vfp_x = -1.0;
+        return;
+    }
+    if (n == 5) {
+        levwin->force_redraw();
+        ROOTWIN->draw_windows();
+        snprintf(tag, sizeof tag, "back");
+        vfp_probe_shot(tag);
+        vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: at %d,%d looking back\n", u.ux, u.uy);
+        return;
+    }
+    vulture_write_log(V_LOG_NOTE, __FILE__, __LINE__, "fpv probe: done\n");
+    vfp_probe_t = 0;
+}
+
 bool
 levelwin::draw()
 {
@@ -23697,6 +24633,7 @@ levelwin::draw()
     vstealth_draw();                                        /* s137 */
     vgs_draw();                                             /* s145 */
     vrt_draw();                                             /* s140 */
+    draw_fpview();                                          /* s253 */
     vtip_draw();                                            /* s142 */
     vhere_draw(this->abs_x, this->abs_y, this->w, this->h); /* s125 */
     if (isok(vhv.x, vhv.y) && !vaim_on) /* s125: monster hover card */
@@ -23818,9 +24755,23 @@ levelwin::handle_timer_event(window *target, void *result, int time)
             break;
         }
 
-        v_rot(sdx, sdy, vulture_view_rot, &mdx, &mdy);
-        view_x += mdx;
-        view_y += mdy;
+        if (sdx || sdy) { /* s254: the way the screen's edge points, on the floor as the camera
+                             shows it (turned, the quarter's own way scrolled aslant) */
+            float qx = 56.0f * (sdx - sdy), qy = 22.0f * (sdx + sdy), ql = sqrtf(qx * qx + qy * qy);
+            float u0, v0, u1, v1, va, vb, mm;
+
+            vulture_persp_unfloor((float) (w / 2), (float) (h / 2), &u0, &v0);
+            vulture_persp_unfloor(w / 2 + qx / ql * 40.0f, h / 2 + qy / ql * 40.0f, &u1, &v1);
+            va = ((u1 - u0) / V_MAP_XMOD + (v1 - v0) / V_MAP_YMOD) / 2.0f;
+            vb = ((v1 - v0) / V_MAP_YMOD - (u1 - u0) / V_MAP_XMOD) / 2.0f;
+            mm = fabsf(va) > fabsf(vb) ? fabsf(va) : fabsf(vb);
+            if (mm > 1e-4f) {
+                v_rot((int) floorf(va / mm * increment + 0.5f), (int) floorf(vb / mm * increment + 0.5f),
+                      vulture_view_rot, &mdx, &mdy);
+                view_x += mdx;
+                view_y += mdy;
+            }
+        }
         }
 
         vcam_clamp(map_data, &view_x, &view_y); /* s236: over what you know, never out into the black */
@@ -23861,6 +24812,10 @@ levelwin::handle_timer_event(window *target, void *result, int time)
         }
         if (vmp_hit(mp.x, mp.y) >= 0)
             return V_EVENT_HANDLED_NOREDRAW;
+        if (vfp_hit(mp.x, mp.y)) { /* s253 */
+            vulture_mouse_set_tooltip("First-person view: what you see, facing the way you last moved\nF10 hides it");
+            return V_EVENT_HANDLED_NOREDRAW;
+        }
         if (vrt_hit(mp.x, mp.y)) { /* s140 */
             std::string t = std::string("Time mode: ") + vrt_names[vrt_get()]
                             + " (" + vrt_speed_nm[vrt_speed < 0 ? 0 : vrt_speed] + " speed)"
@@ -23999,8 +24954,28 @@ levelwin::handle_mousemotion_event(window *target, void *result, int xrel,
         }
         if (vpan_probe_t0) /* probe: s186 */
             vpan_probe_dx += xrel, vpan_probe_dy += yrel, vpan_probe_moves++;
-        vpan_px += xrel * sc;
-        vpan_py += yrel * sc;
+        { /* s254: drag the floor - the square under the pointer stays under it, however the
+             camera is turned and tilted (the drag's screen motion was taken for the art's
+             own view: turned, the map slid aslant; tilted, at the wrong pace) */
+            point m1 = vulture_get_mouse_pos();
+            float x1 = (float) m1.x, y1 = (float) m1.y, x0 = x1 - (float) (xrel * sc), y0 = y1 - (float) (yrel * sc);
+            float u0, v0, u1, v1, du, dv, lim;
+
+            if (vzoom > 1.0) { /* s121: the map under the pointer was drawn nearer the middle */
+                x0 = w / 2 + (float) ((x0 - w / 2) / vzoom), y0 = h / 2 + (float) ((y0 - h / 2) / vzoom);
+                x1 = w / 2 + (float) ((x1 - w / 2) / vzoom), y1 = h / 2 + (float) ((y1 - h / 2) / vzoom);
+            }
+            vulture_persp_unfloor(x0, y0, &u0, &v0); /* the floor there (as drawn, the camera off) */
+            vulture_persp_unfloor(x1, y1, &u1, &v1);
+            du = u1 - u0, dv = v1 - v0;
+            lim = 6.0f * (float) (abs(xrel) + abs(yrel)) * sc + 2.0f; /* toward the horizon: no leaps */
+            if (fabsf(du) + fabsf(dv) > lim) {
+                float kk = lim / (fabsf(du) + fabsf(dv));
+
+                du *= kk, dv *= kk;
+            }
+            vpan_px += du, vpan_py += dv;
+        }
         for (int guard = 0; guard < 64; guard++) {
             double a = (vpan_px / V_MAP_XMOD + vpan_py / V_MAP_YMOD) / 2.0;
             double b = (vpan_py / V_MAP_YMOD - vpan_px / V_MAP_XMOD) / 2.0;
@@ -24065,7 +25040,7 @@ levelwin::handle_mousemotion_event(window *target, void *result, int xrel,
     }
     if (vhb_hit(mouse.x, mouse.y) >= 0 || vpt_hit(mouse.x, mouse.y)
         || vbtn_hit(mouse.x, mouse.y) >= 0 || vmp_hit(mouse.x, mouse.y) >= 0
-        || vgs_hit(mouse.x, mouse.y) >= 0
+        || vgs_hit(mouse.x, mouse.y) >= 0 || vfp_hit(mouse.x, mouse.y) /* s253 */
         || (vpray_rect.w && mouse.x >= vpray_rect.x && mouse.x < vpray_rect.x + vpray_rect.w
             && mouse.y >= vpray_rect.y && mouse.y < vpray_rect.y + vpray_rect.h)) { /* s126, s145, s174 */
         vulture_set_mcursor(V_CURSOR_NORMAL);
@@ -24218,6 +25193,8 @@ levelwin::handle_mousebuttonup_event(window *target, void *result,
         force_redraw();
         return V_EVENT_HANDLED_REDRAW;
     }
+    if (vfp_hit(mouse.x, mouse.y)) /* s253: the first-person view: not the map under it */
+        return V_EVENT_HANDLED_NOREDRAW;
     if (vrt_hit(mouse.x, mouse.y)) { /* s140: click the pill to change mode */
         if (button == SDL_BUTTON_LEFT)
             vrt_cycle();
@@ -24407,6 +25384,14 @@ levelwin::handle_keydown_event(window *target, void *result, int sym, int mod,
     case SDLK_PAUSE: /* s140: cycle the time mode */
         vrt_cycle();
         force_redraw();
+        return V_EVENT_HANDLED_REDRAW;
+
+    case SDLK_F10: /* s253: the first-person view, shown / hidden (kept) */
+        vfp_on = !vfp_on;
+        vfp_save();
+        vfp_x = -1.0; /* shown again: where you are now */
+        force_redraw();
+        pline("First-person view: %s.", vfp_on ? "on" : "off");
         return V_EVENT_HANDLED_REDRAW;
 
     case SDLK_F9: /* s133: dynamic lighting; s145: full / flat / off */
@@ -24641,6 +25626,8 @@ levelwin::map_update(glyph_type type, int prev_glyph, int new_glyph, int x,
                      int y)
 {
     int pixel_x, pixel_y;
+
+    vfp_dirty = true; /* s253: the first-person view draws it again */
     int tl_x = 99999, tl_y = 99999, br_x = 0, br_y = 0;
     vulture_tile *oldtile, *newtile;
 

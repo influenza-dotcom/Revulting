@@ -91,6 +91,7 @@ class levelwin : public window, public mapviewer
     void clear_walls(int y, int x);
     void clear_floor_edges(int y, int x);
     int get_map_cursor(point mappos);
+    void draw_fpview(void); /* s253: the first-person view, top left */
 
     int view_x, view_y; /* Center of displayed map area */
 
